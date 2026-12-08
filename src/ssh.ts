@@ -1,11 +1,52 @@
 // SSH to a cluster over one shared connection, so cluster password and Duo prompts happen once.
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Cluster } from "./config.ts";
 import { capture, type Captured, Fail, run } from "./util.ts";
 
+// Saved cluster passwords live in the macOS login Keychain, never in labgate's own files.
+const KEYCHAIN_SERVICE = "labgate";
+const ASKPASS = `#!/bin/sh
+# Answers SSH password prompts from the macOS Keychain. Every other prompt (Duo, host keys) goes to the terminal.
+case "$1" in
+  *[Pp]assword*) exec /usr/bin/security find-generic-password -s ${KEYCHAIN_SERVICE} -a "$LABGATE_ASKPASS_ACCOUNT" -w ;;
+esac
+printf '%s' "$1" > /dev/tty
+IFS= read -r reply < /dev/tty
+printf '%s\n' "$reply"
+`;
+
+export function hasSavedPassword(name: string): boolean {
+  return process.platform === "darwin" && capture("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name]).code === 0;
+}
+
+/** Ask for the password with the Keychain's own hidden prompt, so it never passes through labgate. */
+export function savePassword(name: string): number {
+  if (process.platform !== "darwin") throw new Fail("Saved passwords use the macOS Keychain");
+  return run("security", ["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", name, "-l", `labgate ${name}`, "-w"]);
+}
+
+export function clearPassword(name: string): boolean {
+  return capture("security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name]).code === 0;
+}
+
+/** Make later ssh calls answer this cluster's password prompt from the Keychain, when one is saved. */
+function useSavedPassword(name: string): void {
+  if (!hasSavedPassword(name)) return;
+  const directory = process.env.LABGATE_HOME ?? join(homedir(), ".labgate");
+  const script = join(directory, "askpass.sh");
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(script, ASKPASS);
+  chmodSync(script, 0o700);
+  process.env.SSH_ASKPASS = script;
+  process.env.SSH_ASKPASS_REQUIRE = "prefer";
+  process.env.LABGATE_ASKPASS_ACCOUNT = name;
+}
+
 /** `user@host`, or the user's own `Host <name>` alias when no login name is configured. */
 export function target(name: string, cluster: Cluster): string {
+  useSavedPassword(name);
   if (cluster.user) return `${cluster.user}@${cluster.host}`;
   const resolved = capture("ssh", ["-G", name]).out;
   const hostname = /^hostname (.+)$/m.exec(resolved)?.[1];
@@ -20,6 +61,8 @@ function options(): string[] {
     "-o", "ControlPersist=8h",
     "-o", "ServerAliveInterval=30",
     "-o", "ServerAliveCountMax=10",
+    // One try with a saved password, so a stale one cannot lock the account.
+    ...(process.env.LABGATE_ASKPASS_ACCOUNT ? ["-o", "NumberOfPasswordPrompts=1"] : []),
   ];
 }
 

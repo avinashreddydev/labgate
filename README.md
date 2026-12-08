@@ -36,6 +36,18 @@ In both cases labgate waits until the tunnel is up (five minutes by default, `--
 
 `lg vpn uf|ucf up|down|status` drives a VPN on its own. Add `--dry-run` to any command to print what it would run.
 
+## Saved SSH password
+
+Key-based SSH is the best option where the cluster allows it. If a cluster asks for your password on every connection, `lg` can answer that prompt for you:
+
+```bash
+lg password set newton       # typed once at a hidden prompt, stored in the macOS login Keychain
+lg up newton                 # the SSH password prompt is now answered automatically
+lg password clear newton
+```
+
+The password is stored only in the Keychain. Duo and other prompts still reach your terminal, and `lg` makes a single attempt per connection so an outdated password cannot lock the account. This covers the cluster SSH login only. The campus VPN sign-in stays in the VPN client because it uses browser SSO and MFA.
+
 ## Jobs
 
 ```bash

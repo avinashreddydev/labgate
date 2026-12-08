@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { type Campus, type Cluster, configPath, getCluster, loadConfig, saveConfig, setKey } from "./config.ts";
-import { closeMaster, masterAlive, sshArgv, sshCapture, sshRun, target } from "./ssh.ts";
+import { clearPassword, closeMaster, hasSavedPassword, masterAlive, savePassword, sshArgv, sshCapture, sshRun, target } from "./ssh.ts";
 import {
   ask, bad, bold, capture, confirm, dim, Fail, ok, quote, remotePath, run, shellJoin, step, tcpReachable, waitFor, warn,
 } from "./util.ts";
@@ -36,6 +36,7 @@ ${bold("Jobs")}
 
 ${bold("Other")}
   lg config [set KEY VALUE]             Show or change settings, such as hpg.user
+  lg password set|clear|status CLUSTER  Keep a cluster SSH password in the macOS Keychain
   lg update                             Install the latest version (also: lg upgrade)
 
 ${bold("Flags")}
@@ -364,6 +365,23 @@ async function recipe(args: Args): Promise<number> {
   return result.code;
 }
 
+function password(args: Args): number {
+  const [, action, name] = args.words;
+  if (!["set", "clear", "status"].includes(action)) throw new Fail("Usage: lg password set|clear|status CLUSTER");
+  getCluster(loadConfig(), name);
+  if (action === "set") {
+    console.log(`Type the SSH password for ${name}. It is stored in your macOS login Keychain, not in labgate's files.`);
+    if (savePassword(name) !== 0) throw new Fail("The password was not saved");
+    ok(`Saved. lg will answer ${name}'s password prompt for you. Remove it with: lg password clear ${name}`);
+  } else if (action === "clear") {
+    if (clearPassword(name)) ok(`Removed the saved password for ${name}`);
+    else warn(`There was no saved password for ${name}`);
+  } else {
+    console.log(`${name}: ${hasSavedPassword(name) ? "password saved in the Keychain" : "no saved password"}`);
+  }
+  return 0;
+}
+
 function config(args: Args): number {
   const settings = loadConfig();
   if (args.words[1] === "set") {
@@ -395,6 +413,7 @@ export async function main(argv: string[]): Promise<number> {
     case "doctor": return doctor(args);
     case "status": return showStatus();
     case "config": return config(args);
+    case "password": return password(args);
     case "recipe": return recipe(args);
     case "update":
     case "upgrade":

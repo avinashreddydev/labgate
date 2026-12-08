@@ -149,9 +149,43 @@ function setKey(config2, key, value) {
 }
 
 // src/ssh.ts
+import { chmodSync, mkdirSync as mkdirSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import { join as join2 } from "node:path";
+var KEYCHAIN_SERVICE = "labgate";
+var ASKPASS = `#!/bin/sh
+# Answers SSH password prompts from the macOS Keychain. Every other prompt (Duo, host keys) goes to the terminal.
+case "$1" in
+  *[Pp]assword*) exec /usr/bin/security find-generic-password -s ${KEYCHAIN_SERVICE} -a "$LABGATE_ASKPASS_ACCOUNT" -w ;;
+esac
+printf '%s' "$1" > /dev/tty
+IFS= read -r reply < /dev/tty
+printf '%s
+' "$reply"
+`;
+function hasSavedPassword(name) {
+  return process.platform === "darwin" && capture("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name]).code === 0;
+}
+function savePassword(name) {
+  if (process.platform !== "darwin") throw new Fail("Saved passwords use the macOS Keychain");
+  return run("security", ["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", name, "-l", `labgate ${name}`, "-w"]);
+}
+function clearPassword(name) {
+  return capture("security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name]).code === 0;
+}
+function useSavedPassword(name) {
+  if (!hasSavedPassword(name)) return;
+  const directory = process.env.LABGATE_HOME ?? join2(homedir2(), ".labgate");
+  const script = join2(directory, "askpass.sh");
+  mkdirSync2(directory, { recursive: true });
+  writeFileSync2(script, ASKPASS);
+  chmodSync(script, 448);
+  process.env.SSH_ASKPASS = script;
+  process.env.SSH_ASKPASS_REQUIRE = "prefer";
+  process.env.LABGATE_ASKPASS_ACCOUNT = name;
+}
 function target(name, cluster2) {
+  useSavedPassword(name);
   if (cluster2.user) return `${cluster2.user}@${cluster2.host}`;
   const resolved = capture("ssh", ["-G", name]).out;
   const hostname = /^hostname (.+)$/m.exec(resolved)?.[1];
@@ -169,7 +203,9 @@ function options() {
     "-o",
     "ServerAliveInterval=30",
     "-o",
-    "ServerAliveCountMax=10"
+    "ServerAliveCountMax=10",
+    // One try with a saved password, so a stale one cannot lock the account.
+    ...process.env.LABGATE_ASKPASS_ACCOUNT ? ["-o", "NumberOfPasswordPrompts=1"] : []
   ];
 }
 function sshArgv(dest, command, tty = false) {
@@ -620,7 +656,7 @@ function down(campus, options2) {
 }
 
 // src/cli.ts
-var VERSION = true ? "0.2.1" : "dev";
+var VERSION = true ? "0.3.0" : "dev";
 var INSTALL_URL = process.env.LABGATE_INSTALL_URL ?? "https://raw.githubusercontent.com/avinashreddydev/labgate/main/install.sh";
 var HELP = `${bold("lg")} ${VERSION} (labgate): campus VPN, SSH, and Slurm jobs from a Mac
 
@@ -647,6 +683,7 @@ ${bold("Jobs")}
 
 ${bold("Other")}
   lg config [set KEY VALUE]             Show or change settings, such as hpg.user
+  lg password set|clear|status CLUSTER  Keep a cluster SSH password in the macOS Keychain
   lg update                             Install the latest version (also: lg upgrade)
 
 ${bold("Flags")}
@@ -953,6 +990,22 @@ async function recipe(args) {
   if (id) console.log(dim(`Follow it: lg logs ${name} ${id} -f`));
   return result.code;
 }
+function password(args) {
+  const [, action, name] = args.words;
+  if (!["set", "clear", "status"].includes(action)) throw new Fail("Usage: lg password set|clear|status CLUSTER");
+  getCluster(loadConfig(), name);
+  if (action === "set") {
+    console.log(`Type the SSH password for ${name}. It is stored in your macOS login Keychain, not in labgate's files.`);
+    if (savePassword(name) !== 0) throw new Fail("The password was not saved");
+    ok(`Saved. lg will answer ${name}'s password prompt for you. Remove it with: lg password clear ${name}`);
+  } else if (action === "clear") {
+    if (clearPassword(name)) ok(`Removed the saved password for ${name}`);
+    else warn(`There was no saved password for ${name}`);
+  } else {
+    console.log(`${name}: ${hasSavedPassword(name) ? "password saved in the Keychain" : "no saved password"}`);
+  }
+  return 0;
+}
 function config(args) {
   const settings = loadConfig();
   if (args.words[1] === "set") {
@@ -987,6 +1040,8 @@ async function main(argv) {
       return showStatus();
     case "config":
       return config(args);
+    case "password":
+      return password(args);
     case "recipe":
       return recipe(args);
     case "update":

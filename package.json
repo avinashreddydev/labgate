@@ -1,6 +1,6 @@
 {
   "name": "labgate",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "One command from a Mac to the lab clusters: campus VPN, SSH, and Slurm jobs.",
   "type": "module",
   "private": true,
