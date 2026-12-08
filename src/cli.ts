@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { type Campus, type Cluster, configPath, getCluster, loadConfig, saveConfig, setKey } from "./config.ts";
-import { clearPassword, closeMaster, hasSavedPassword, masterAlive, savePassword, sshArgv, sshCapture, sshRun, target } from "./ssh.ts";
+import { clearPassword, closeMaster, dropStaleMaster, hasSavedPassword, masterAlive, savePassword, sshArgv, sshCapture, sshRun, target } from "./ssh.ts";
 import {
   ask, bad, bold, capture, confirm, dim, Fail, ok, quote, remotePath, run, shellJoin, step, tcpReachable, waitFor, warn,
 } from "./util.ts";
@@ -114,13 +114,17 @@ async function up(name: string, cluster: Cluster, args: Args): Promise<number> {
   const config = loadConfig();
   const dest = target(name, cluster);
   const dryRun = args.flags.has("dry-run");
+  let newTunnel = false;
   if (!args.flags.has("no-vpn")) {
-    await vpn.up(cluster.vpn, { gateway: config.ucfVpnHost, timeoutSeconds: timeoutSeconds(args), dryRun });
+    newTunnel = await vpn.up(cluster.vpn, { gateway: config.ucfVpnHost, timeoutSeconds: timeoutSeconds(args), dryRun });
   }
   if (dryRun) {
     console.log(shellJoin(sshArgv(dest, "hostname")));
     return 0;
   }
+  // A shared connection from before the tunnel came up is dead. Reusing it would hang.
+  if (newTunnel) closeMaster(dest);
+  else if (dropStaleMaster(dest)) warn(`The earlier SSH connection to ${name} had stopped answering, so it was closed`);
   if (!masterAlive(dest)) {
     const reachable = await waitFor(async () => ((await tcpReachable(cluster.host, 22)) ? true : undefined), 20000);
     if (!reachable) throw new Fail(`${cluster.host}:22 is not reachable. Check the VPN route, then run lg up ${name} again.`);
@@ -443,6 +447,9 @@ export async function main(argv: string[]): Promise<number> {
   if (!clusterCommands.includes(command)) throw new Fail(`Unknown command "${command}". Run lg --help`);
   const cluster = getCluster(loadConfig(), second);
   const dest = () => target(second, cluster);
+  if (command !== "up" && command !== "connect" && command !== "down" && !args.flags.has("dry-run") && dropStaleMaster(dest())) {
+    throw new Fail(`The SSH connection to ${second} had stopped answering, likely because the VPN dropped. Run: lg up ${second}`);
+  }
   switch (command) {
     case "up":
     case "connect": return up(second, cluster, args);

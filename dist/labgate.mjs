@@ -200,12 +200,15 @@ function options() {
     `ControlPath=${join2(homedir2(), ".ssh", "labgate-%C")}`,
     "-o",
     "ControlPersist=8h",
+    // A dead link is noticed within a minute instead of hanging.
     "-o",
-    "ServerAliveInterval=30",
+    "ServerAliveInterval=15",
     "-o",
-    "ServerAliveCountMax=10",
+    "ServerAliveCountMax=4",
     // One try with a saved password, so a stale one cannot lock the account.
-    ...process.env.LABGATE_ASKPASS_ACCOUNT ? ["-o", "NumberOfPasswordPrompts=1"] : []
+    ...process.env.LABGATE_ASKPASS_ACCOUNT ? ["-o", "NumberOfPasswordPrompts=1"] : [],
+    // With no terminal and no saved password nobody can answer a prompt, so do not spend login attempts on it.
+    ...!process.env.LABGATE_ASKPASS_ACCOUNT && !process.stdin.isTTY ? ["-o", "BatchMode=yes"] : []
   ];
 }
 function sshArgv(dest, command, tty = false) {
@@ -213,6 +216,13 @@ function sshArgv(dest, command, tty = false) {
 }
 function masterAlive(dest) {
   return capture("ssh", [...options(), "-O", "check", dest]).code === 0;
+}
+function dropStaleMaster(dest) {
+  if (!masterAlive(dest)) return false;
+  const [program, ...args] = sshArgv(dest, "true");
+  if (capture(program, args, { timeoutMs: 8e3 }).code === 0) return false;
+  closeMaster(dest);
+  return true;
 }
 function closeMaster(dest) {
   capture("ssh", [...options(), "-O", "exit", dest]);
@@ -605,13 +615,13 @@ async function up(campus, options2) {
   const label = CAMPUS_LABEL[campus];
   if (options2.dryRun) {
     for (const line of plan(campus, "up", options2.gateway)) console.log(line);
-    return;
+    return false;
   }
   const current = status(campus);
   if (current.state === "missing") throw new Fail(current.note);
   if (current.state === "connected") {
     ok(`${label} is connected`);
-    return;
+    return false;
   }
   if (campus === "uf") {
     const service = eduvpnService();
@@ -632,6 +642,7 @@ async function up(campus, options2) {
   const connected = await waitFor(() => status(campus).state === "connected" ? true : void 0, options2.timeoutSeconds * 1e3);
   if (!connected) throw new Fail(`${label} did not connect within ${options2.timeoutSeconds}s. Finish sign-in in the client and run the command again.`);
   ok(`${label} is connected`);
+  return true;
 }
 function down(campus, options2) {
   const label = CAMPUS_LABEL[campus];
@@ -656,7 +667,7 @@ function down(campus, options2) {
 }
 
 // src/cli.ts
-var VERSION = true ? "0.3.0" : "dev";
+var VERSION = true ? "0.3.1" : "dev";
 var INSTALL_URL = process.env.LABGATE_INSTALL_URL ?? "https://raw.githubusercontent.com/avinashreddydev/labgate/main/install.sh";
 var HELP = `${bold("lg")} ${VERSION} (labgate): campus VPN, SSH, and Slurm jobs from a Mac
 
@@ -743,13 +754,16 @@ async function up2(name, cluster2, args) {
   const config2 = loadConfig();
   const dest = target(name, cluster2);
   const dryRun = args.flags.has("dry-run");
+  let newTunnel = false;
   if (!args.flags.has("no-vpn")) {
-    await up(cluster2.vpn, { gateway: config2.ucfVpnHost, timeoutSeconds: timeoutSeconds(args), dryRun });
+    newTunnel = await up(cluster2.vpn, { gateway: config2.ucfVpnHost, timeoutSeconds: timeoutSeconds(args), dryRun });
   }
   if (dryRun) {
     console.log(shellJoin(sshArgv(dest, "hostname")));
     return 0;
   }
+  if (newTunnel) closeMaster(dest);
+  else if (dropStaleMaster(dest)) warn(`The earlier SSH connection to ${name} had stopped answering, so it was closed`);
   if (!masterAlive(dest)) {
     const reachable = await waitFor(async () => await tcpReachable(cluster2.host, 22) ? true : void 0, 2e4);
     if (!reachable) throw new Fail(`${cluster2.host}:22 is not reachable. Check the VPN route, then run lg up ${name} again.`);
@@ -1072,6 +1086,9 @@ async function main(argv) {
   if (!clusterCommands.includes(command)) throw new Fail(`Unknown command "${command}". Run lg --help`);
   const cluster2 = getCluster(loadConfig(), second);
   const dest = () => target(second, cluster2);
+  if (command !== "up" && command !== "connect" && command !== "down" && !args.flags.has("dry-run") && dropStaleMaster(dest())) {
+    throw new Fail(`The SSH connection to ${second} had stopped answering, likely because the VPN dropped. Run: lg up ${second}`);
+  }
   switch (command) {
     case "up":
     case "connect":

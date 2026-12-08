@@ -59,10 +59,13 @@ function options(): string[] {
     "-o", "ControlMaster=auto",
     "-o", `ControlPath=${join(homedir(), ".ssh", "labgate-%C")}`,
     "-o", "ControlPersist=8h",
-    "-o", "ServerAliveInterval=30",
-    "-o", "ServerAliveCountMax=10",
+    // A dead link is noticed within a minute instead of hanging.
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=4",
     // One try with a saved password, so a stale one cannot lock the account.
     ...(process.env.LABGATE_ASKPASS_ACCOUNT ? ["-o", "NumberOfPasswordPrompts=1"] : []),
+    // With no terminal and no saved password nobody can answer a prompt, so do not spend login attempts on it.
+    ...(!process.env.LABGATE_ASKPASS_ACCOUNT && !process.stdin.isTTY ? ["-o", "BatchMode=yes"] : []),
   ];
 }
 
@@ -73,6 +76,18 @@ export function sshArgv(dest: string, command?: string, tty = false): string[] {
 /** True when a shared connection to `dest` is already open. Makes no network connection. */
 export function masterAlive(dest: string): boolean {
   return capture("ssh", [...options(), "-O", "check", dest]).code === 0;
+}
+
+/**
+ * Drop a shared connection that no longer answers, such as one left over from before the VPN dropped.
+ * Returns true when a dead connection was removed.
+ */
+export function dropStaleMaster(dest: string): boolean {
+  if (!masterAlive(dest)) return false;
+  const [program, ...args] = sshArgv(dest, "true");
+  if (capture(program, args, { timeoutMs: 8000 }).code === 0) return false;
+  closeMaster(dest);
+  return true;
 }
 
 export function closeMaster(dest: string): void {

@@ -93,18 +93,21 @@ export interface UpOptions {
   dryRun: boolean;
 }
 
-/** Bring the campus VPN up, waiting for the user to finish SSO in the official client. */
-export async function up(campus: Campus, options: UpOptions): Promise<void> {
+/**
+ * Bring the campus VPN up, waiting for the user to finish SSO in the official client.
+ * Returns true when a new tunnel was started, which means older SSH connections through it are dead.
+ */
+export async function up(campus: Campus, options: UpOptions): Promise<boolean> {
   const label = CAMPUS_LABEL[campus];
   if (options.dryRun) {
     for (const line of plan(campus, "up", options.gateway)) console.log(line);
-    return;
+    return false;
   }
   const current = status(campus);
   if (current.state === "missing") throw new Fail(current.note!);
   if (current.state === "connected") {
     ok(`${label} is connected`);
-    return;
+    return false;
   }
   if (campus === "uf") {
     const service = eduvpnService();
@@ -126,6 +129,7 @@ export async function up(campus: Campus, options: UpOptions): Promise<void> {
   const connected = await waitFor(() => (status(campus).state === "connected" ? true : undefined), options.timeoutSeconds * 1000);
   if (!connected) throw new Fail(`${label} did not connect within ${options.timeoutSeconds}s. Finish sign-in in the client and run the command again.`);
   ok(`${label} is connected`);
+  return true;
 }
 
 export function down(campus: Campus, options: { gateway: string; dryRun: boolean }): void {
