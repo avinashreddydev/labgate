@@ -1,0 +1,20 @@
+{
+  "name": "labgate",
+  "version": "0.1.0",
+  "description": "One command from a Mac to the lab clusters: campus VPN, SSH, and Slurm jobs.",
+  "type": "module",
+  "private": true,
+  "bin": { "labgate": "dist/labgate.mjs" },
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/*.test.ts",
+    "check": "npm run typecheck && npm test && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  }
+}

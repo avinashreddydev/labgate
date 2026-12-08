@@ -1,0 +1,379 @@
+import { existsSync, readFileSync } from "node:fs";
+import { type Campus, type Cluster, configPath, getCluster, loadConfig, saveConfig, setKey } from "./config.ts";
+import { closeMaster, masterAlive, sshArgv, sshCapture, sshRun, target } from "./ssh.ts";
+import {
+  ask, bad, bold, capture, confirm, dim, Fail, ok, quote, remotePath, run, shellJoin, step, tcpReachable, waitFor, warn,
+} from "./util.ts";
+import * as vpn from "./vpn.ts";
+
+declare const LABGATE_VERSION: string;
+const VERSION = typeof LABGATE_VERSION === "string" ? LABGATE_VERSION : "dev";
+const INSTALL_URL = process.env.LABGATE_INSTALL_URL ?? "https://raw.githubusercontent.com/avinashreddydev/labgate/main/install.sh";
+
+const HELP = `${bold("lg")} ${VERSION} (labgate): campus VPN, SSH, and Slurm jobs from a Mac
+
+${bold("First run")}
+  lg setup                              Save your cluster login names
+  lg doctor [--net]                     Check VPN clients, SSH, and config (offline unless --net)
+
+${bold("Connect")}
+  lg up CLUSTER                         VPN up, then open a shared SSH connection
+  lg down CLUSTER                       Close the SSH connection and disconnect the VPN
+  lg status                             VPN and SSH state for every cluster
+  lg vpn uf|ucf up|down|status          Drive one campus VPN client
+  lg ssh CLUSTER [COMMAND...]           Login shell, or run one command
+
+${bold("Jobs")}
+  lg jobs CLUSTER                       squeue --me
+  lg submit CLUSTER SCRIPT [--chdir DIR] [--remote] [-- SBATCH_ARGS...]
+  lg logs CLUSTER JOBID [-f]            Print or follow the job's output file
+  lg cancel CLUSTER JOBID
+  lg recipe CLUSTER [--dir DIR] [--submit] ARGS...
+                                        Run ModelRecipes recipe.py on the cluster.
+                                        With plan-train, --submit runs the planned sbatch.
+
+${bold("Other")}
+  lg config [set KEY VALUE]             Show or change settings, such as hpg.user
+  lg update                             Install the latest release
+
+${bold("Flags")}
+  --dry-run       Print the commands without running them
+  --yes           Skip confirmation prompts
+  --no-vpn        Skip the VPN step in up
+  --timeout SEC   How long to wait for VPN sign-in (default 300)
+
+Clusters: hpg (UF eduVPN), newton and eustis (UCF Cisco Secure Client).`;
+
+export interface Args {
+  words: string[];
+  /** Everything after a bare `--`. */
+  rest: string[];
+  flags: Set<string>;
+  values: Record<string, string>;
+}
+
+const BOOLEAN_FLAGS = ["dry-run", "yes", "no-vpn", "net", "follow", "remote", "submit", "help", "version"];
+const VALUE_FLAGS = ["timeout", "chdir", "dir"];
+/** Commands whose arguments belong to another program, so only flags before them are ours. */
+const PASSTHROUGH = ["ssh", "recipe"];
+
+export function parseArgs(argv: string[]): Args {
+  const args: Args = { words: [], rest: [], flags: new Set(), values: {} };
+  for (let index = 0; index < argv.length; index++) {
+    const word = argv[index];
+    if (word === "--") {
+      args.rest = argv.slice(index + 1);
+      break;
+    }
+    const name = word === "-f" ? "follow" : word === "-h" ? "help" : word.startsWith("--") ? word.slice(2) : "";
+    // After `ssh CLUSTER` or `recipe CLUSTER`, unknown flags pass through to the remote program.
+    const passthrough = PASSTHROUGH.includes(args.words[0]) && args.words.length >= 2;
+    if (BOOLEAN_FLAGS.includes(name) && !(passthrough && (name === "help" || name === "version" || name === "follow"))) {
+      args.flags.add(name);
+    } else if (VALUE_FLAGS.includes(name)) {
+      const value = argv[++index];
+      if (value === undefined) throw new Fail(`--${name} needs a value`);
+      args.values[name] = value;
+    } else if (word.startsWith("-") && !passthrough) {
+      throw new Fail(`Unknown flag ${word}. Put flags for sbatch after --`);
+    } else {
+      args.words.push(word);
+    }
+  }
+  return args;
+}
+
+export function parseJobId(out: string): string | undefined {
+  return /Submitted batch job (\d+)/.exec(out)?.[1];
+}
+
+function jobId(value: string | undefined): string {
+  if (!value || !/^\d+(_\d+)?$/.test(value)) throw new Fail("Give a numeric Slurm job id");
+  return value;
+}
+
+function timeoutSeconds(args: Args): number {
+  const seconds = Number(args.values.timeout ?? 300);
+  if (!Number.isFinite(seconds) || seconds <= 0) throw new Fail("--timeout takes a positive number of seconds");
+  return seconds;
+}
+
+/** Print a remote command for --dry-run, or run it attached to the terminal. */
+function remote(dest: string, command: string, args: Args, tty = false): number {
+  if (args.flags.has("dry-run")) {
+    console.log(shellJoin(sshArgv(dest, command, tty)));
+    return 0;
+  }
+  return sshRun(dest, command, tty);
+}
+
+async function up(name: string, cluster: Cluster, args: Args): Promise<number> {
+  const config = loadConfig();
+  const dest = target(name, cluster);
+  const dryRun = args.flags.has("dry-run");
+  if (!args.flags.has("no-vpn")) {
+    await vpn.up(cluster.vpn, { gateway: config.ucfVpnHost, timeoutSeconds: timeoutSeconds(args), dryRun });
+  }
+  if (dryRun) {
+    console.log(shellJoin(sshArgv(dest, "hostname")));
+    return 0;
+  }
+  if (!masterAlive(dest)) {
+    const reachable = await waitFor(async () => ((await tcpReachable(cluster.host, 22)) ? true : undefined), 20000);
+    if (!reachable) throw new Fail(`${cluster.host}:22 is not reachable. Check the VPN route, then run lg up ${name} again.`);
+    step(`Opening SSH to ${dest}. Answer any password or Duo prompt once.`);
+  }
+  const result = sshCapture(dest, "hostname");
+  if (result.code !== 0) throw new Fail(`SSH to ${dest} failed.\n${result.err.trim()}`);
+  ok(`${name} is ready on ${result.out.trim()}. Try: lg jobs ${name}`);
+  return 0;
+}
+
+function down(name: string, cluster: Cluster, args: Args): number {
+  const config = loadConfig();
+  const dryRun = args.flags.has("dry-run");
+  const dest = target(name, cluster);
+  if (dryRun) console.log(`ssh -O exit ${dest}`);
+  else closeMaster(dest);
+  const shared = Object.entries(config.clusters).filter(([other, value]) => other !== name && value.vpn === cluster.vpn);
+  const inUse = dryRun ? [] : shared.filter(([other, value]) => {
+    try {
+      return masterAlive(target(other, value));
+    } catch {
+      return false;
+    }
+  });
+  if (inUse.length) {
+    warn(`Leaving ${vpn.CAMPUS_LABEL[cluster.vpn]} up because ${inUse.map(([other]) => other).join(", ")} still has an SSH connection`);
+    return 0;
+  }
+  vpn.down(cluster.vpn, { gateway: config.ucfVpnHost, dryRun });
+  return 0;
+}
+
+function describe(state: vpn.VpnStatus): string {
+  return `${state.state}${state.note ? dim(` (${state.note})`) : ""}`;
+}
+
+function showStatus(): number {
+  const config = loadConfig();
+  for (const campus of ["uf", "ucf"] as Campus[]) {
+    const state = vpn.status(campus);
+    (state.state === "connected" ? ok : state.state === "missing" ? bad : warn)(`${vpn.CAMPUS_LABEL[campus]}: ${describe(state)}`);
+  }
+  for (const [name, cluster] of Object.entries(config.clusters)) {
+    try {
+      const dest = target(name, cluster);
+      (masterAlive(dest) ? ok : warn)(`${name}: ${dest}, SSH ${masterAlive(dest) ? "connected" : "not connected"}`);
+    } catch (error) {
+      warn(`${name}: ${(error as Error).message}`);
+    }
+  }
+  return 0;
+}
+
+async function doctor(args: Args): Promise<number> {
+  const config = loadConfig();
+  let problems = 0;
+  const check = (pass: boolean, text: string) => {
+    (pass ? ok : bad)(text);
+    if (!pass) problems++;
+  };
+  check(process.platform === "darwin", `macOS ${process.platform === "darwin" ? "detected" : "is required for VPN control; SSH and job commands still work"}`);
+  check(Number(process.versions.node.split(".")[0]) >= 20, `Node ${process.versions.node}`);
+  check(capture("ssh", ["-V"]).code === 0, "OpenSSH client");
+  for (const campus of ["uf", "ucf"] as Campus[]) {
+    const state = vpn.status(campus);
+    check(state.state !== "missing", `${vpn.CAMPUS_LABEL[campus]}: ${describe(state)}`);
+  }
+  console.log(dim(`Config: ${configPath()}${existsSync(configPath()) ? "" : " (not created yet, using defaults)"}`));
+  for (const [name, cluster] of Object.entries(config.clusters)) {
+    let dest: string;
+    try {
+      dest = target(name, cluster);
+    } catch (error) {
+      warn(`${name}: ${(error as Error).message}`);
+      continue;
+    }
+    let line = `${name}: ${dest} via ${vpn.CAMPUS_LABEL[cluster.vpn]}`;
+    if (masterAlive(dest)) line += ", SSH connected";
+    if (args.flags.has("net")) {
+      const reachable = await tcpReachable(cluster.host, 22);
+      line += reachable ? ", port 22 reachable" : ", port 22 not reachable from the current network";
+    }
+    check(true, line);
+  }
+  if (!args.flags.has("net")) console.log(dim("Offline checks only. Add --net to test whether each login node answers on port 22."));
+  return problems ? 1 : 0;
+}
+
+async function setup(): Promise<number> {
+  if (!process.stdin.isTTY) throw new Fail("setup is interactive. Use: lg config set hpg.user YOUR_USERNAME");
+  const config = loadConfig();
+  console.log("Enter your login name on each cluster. Leave it empty to skip a cluster or to use your own ~/.ssh/config alias.\n");
+  for (const [name, cluster] of Object.entries(config.clusters)) {
+    cluster.user = await ask(`${bold(name)} (${cluster.host}) username:`, cluster.user);
+  }
+  const hpg = config.clusters.hpg;
+  if (hpg) hpg.recipesDir = await ask("ModelRecipes checkout on HiPerGator:", hpg.recipesDir);
+  saveConfig(config);
+  ok(`Saved ${configPath()}`);
+  console.log(`Next: ${bold("lg doctor")} then ${bold("lg up hpg")}`);
+  return 0;
+}
+
+function submit(name: string, cluster: Cluster, args: Args): number {
+  const script = args.words[2];
+  if (!script) throw new Fail("Usage: lg submit CLUSTER SCRIPT [--chdir DIR] [--remote] [-- SBATCH_ARGS...]");
+  const dest = target(name, cluster);
+  const chdir = args.values.chdir ? `cd ${remotePath(args.values.chdir)} && ` : "";
+  const isRemote = args.flags.has("remote");
+  // A local script is piped to sbatch, so nothing is copied to the cluster first.
+  const command = `${chdir}${shellJoin(["sbatch", ...args.rest])}${isRemote ? ` ${remotePath(script)}` : ""}`;
+  let input: string | undefined;
+  if (!isRemote) {
+    if (!existsSync(script)) throw new Fail(`No local file ${script}. Add --remote for a path on the cluster.`);
+    input = readFileSync(script, "utf8");
+    if (!input.startsWith("#!")) throw new Fail(`${script} must start with a #! line for sbatch`);
+  }
+  if (args.flags.has("dry-run")) {
+    console.log(`${shellJoin(sshArgv(dest, command))}${isRemote ? "" : ` < ${quote(script)}`}`);
+    return 0;
+  }
+  const result = sshCapture(dest, command, input ?? "");
+  process.stdout.write(result.out);
+  process.stderr.write(result.err);
+  const id = parseJobId(result.out);
+  if (id) console.log(dim(`Follow it: lg logs ${name} ${id} -f`));
+  return result.code;
+}
+
+function logs(name: string, cluster: Cluster, args: Args): number {
+  const id = jobId(args.words[2]);
+  const follow = args.flags.has("follow") ? "-f " : "";
+  const command =
+    `f=$(scontrol show job ${id} 2>/dev/null | sed -n 's/^ *StdOut=//p'); ` +
+    `[ -n "$f" ] || { echo "Slurm no longer lists job ${id}. Read its output file with: lg ssh ${name} tail FILE" >&2; exit 1; }; ` +
+    `echo "==> $f"; tail -n 100 ${follow}"$f"`;
+  return remote(target(name, cluster), command, args);
+}
+
+async function recipe(name: string, cluster: Cluster, args: Args): Promise<number> {
+  const recipeArgs = [...args.words.slice(2), ...args.rest];
+  if (!recipeArgs.length) throw new Fail("Usage: lg recipe CLUSTER [--dir DIR] [--submit] list|show|plan-train|plan-serve ...");
+  const dest = target(name, cluster);
+  const prefix = `${cluster.prelude ? `${cluster.prelude} && ` : ""}cd ${remotePath(args.values.dir ?? cluster.recipesDir)} && `;
+  const python = shellJoin([cluster.python, "recipe.py"]);
+  if (!args.flags.has("submit")) return remote(dest, `${prefix}${python} ${shellJoin(recipeArgs)}`, args);
+
+  if (recipeArgs[0] !== "plan-train") throw new Fail("--submit works with plan-train, which renders an sbatch command");
+  const planArgs = recipeArgs.filter((word) => word !== "--shell");
+  if (!planArgs.includes("--check")) planArgs.push("--check");
+  const planCommand = `${prefix}${python} ${shellJoin([...planArgs, "--shell"])}`;
+  if (args.flags.has("dry-run")) {
+    console.log(shellJoin(sshArgv(dest, planCommand)));
+    console.log(dim("# then, after you confirm, the sbatch line that prints"));
+    return 0;
+  }
+  const planned = sshCapture(dest, planCommand);
+  const line = planned.out.trim();
+  if (planned.code !== 0 || !/^env .*\bsbatch\b/.test(line) || line.includes("\n")) {
+    throw new Fail(`recipe.py did not return an sbatch command.\n${(planned.err || planned.out).trim()}`);
+  }
+  console.log(`${bold("Planned on")} ${name}:\n${line}\n`);
+  if (!(await confirm(`Submit this job on ${name}?`, args.flags.has("yes")))) {
+    console.log("Not submitted.");
+    return 0;
+  }
+  const result = sshCapture(dest, `${prefix}${line}`);
+  process.stdout.write(result.out);
+  process.stderr.write(result.err);
+  const id = parseJobId(result.out);
+  if (id) console.log(dim(`Follow it: lg logs ${name} ${id} -f`));
+  return result.code;
+}
+
+function config(args: Args): number {
+  const settings = loadConfig();
+  if (args.words[1] === "set") {
+    const [key, ...value] = args.words.slice(2);
+    if (!key || !value.length) throw new Fail("Usage: lg config set KEY VALUE, for example hpg.user jdoe.ucf");
+    setKey(settings, key, value.join(" "));
+    saveConfig(settings);
+    ok(`${key} = ${value.join(" ")}`);
+    return 0;
+  }
+  console.log(dim(configPath()));
+  console.log(JSON.stringify(settings, null, 2));
+  return 0;
+}
+
+export async function main(argv: string[]): Promise<number> {
+  const args = parseArgs(argv);
+  const [command, second] = args.words;
+  if (args.flags.has("version") || command === "version") {
+    console.log(VERSION);
+    return 0;
+  }
+  if (!command || args.flags.has("help") || command === "help") {
+    console.log(HELP);
+    return 0;
+  }
+  switch (command) {
+    case "setup": return setup();
+    case "doctor": return doctor(args);
+    case "status": return showStatus();
+    case "config": return config(args);
+    case "update":
+      if (args.flags.has("dry-run")) {
+        console.log(`curl -fsSL ${INSTALL_URL} | bash`);
+        return 0;
+      }
+      return run("bash", ["-c", `set -o pipefail; curl -fsSL ${quote(INSTALL_URL)} | bash`]);
+    case "vpn": {
+      const action = args.words[2];
+      if ((second !== "uf" && second !== "ucf") || !["up", "down", "status"].includes(action)) {
+        throw new Fail("Usage: lg vpn uf|ucf up|down|status");
+      }
+      const gateway = loadConfig().ucfVpnHost;
+      const dryRun = args.flags.has("dry-run");
+      if (action === "up") await vpn.up(second, { gateway, timeoutSeconds: timeoutSeconds(args), dryRun });
+      else if (action === "down") vpn.down(second, { gateway, dryRun });
+      else {
+        const state = vpn.status(second);
+        console.log(`${vpn.CAMPUS_LABEL[second]}: ${describe(state)}`);
+        return state.state === "connected" ? 0 : 1;
+      }
+      return 0;
+    }
+  }
+  const clusterCommands = ["up", "connect", "down", "ssh", "jobs", "submit", "logs", "cancel", "recipe"];
+  if (!clusterCommands.includes(command)) throw new Fail(`Unknown command "${command}". Run lg --help`);
+  const cluster = getCluster(loadConfig(), second);
+  const dest = () => target(second, cluster);
+  switch (command) {
+    case "up":
+    case "connect": return up(second, cluster, args);
+    case "down": return down(second, cluster, args);
+    case "ssh": {
+      const words = [...args.words.slice(2), ...args.rest];
+      return remote(dest(), words.length === 1 ? words[0] : shellJoin(words), args, !words.length);
+    }
+    case "jobs": return remote(dest(), "squeue --me", args);
+    case "cancel": return remote(dest(), `scancel ${jobId(args.words[2])}`, args);
+    case "submit": return submit(second, cluster, args);
+    case "logs": return logs(second, cluster, args);
+    default: return recipe(second, cluster, args);
+  }
+}
+
+if (process.argv[1] && !process.argv[1].endsWith(".test.ts") && !process.env.LABGATE_NO_MAIN) {
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (error) => {
+      if (error instanceof Fail) bad(error.message);
+      else console.error(error);
+      process.exit(1);
+    },
+  );
+}
