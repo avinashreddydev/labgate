@@ -124,3 +124,76 @@ test("recipe options accept both --flag value and --flag=value", () => {
   assert.ok(parsed.flags.has("check"));
   assert.throws(() => recipeOptions(["--bogus"]), /Unknown recipe flag/);
 });
+
+const sso = await import("./sso.ts");
+
+test("gateway sign-in request is read and answered", () => {
+  const xml = `<config-auth client="vpn" type="auth-request"><opaque is-for="sg"><tunnel-group>UCF_Students_ADFS</tunnel-group><config-hash>1</config-hash></opaque>
+<auth id="main"><sso-v2-login>https://vpn.example.edu/+CSCOE+/saml/sp/login?ctx=1&#x26;acsamlcap=v2</sso-v2-login>
+<sso-v2-token-cookie-name>acSamlv2Token</sso-v2-token-cookie-name></auth></config-auth>`;
+  const request = sso.parseAuthRequest(xml);
+  assert.equal(request.loginUrl, "https://vpn.example.edu/+CSCOE+/saml/sp/login?ctx=1&acsamlcap=v2");
+  assert.equal(request.tokenCookie, "acSamlv2Token");
+  const reply = sso.authReply(request.opaque, "tok<en");
+  assert.match(reply, /type="auth-reply"/);
+  assert.ok(reply.includes(request.opaque));
+  assert.ok(reply.includes("<sso-token>tok&#60;en</sso-token>"));
+  assert.match(sso.initRequest("vpn.example.edu", "UCF Students"), /<group-select>UCF Students<\/group-select>/);
+  assert.doesNotMatch(sso.initRequest("vpn.example.edu", ""), /group-select/);
+  assert.equal(sso.parseSessionToken("<config-auth type=\"complete\"><session-token>ABC@123</session-token></config-auth>"), "ABC@123");
+  assert.throws(() => sso.parseSessionToken("<config-auth><error id=\"13\">Login failed.</error></config-auth>"), /Login failed/);
+  assert.throws(() => sso.parseAuthRequest("<config-auth><auth><message>Enter password</message></auth></config-auth>"), /Enter password/);
+});
+
+test("Microsoft page settings and self-posting forms are read", () => {
+  const html = `<script>//<![CDATA[\n$Config={"pgid":"ConvergedTFA","sFT":"a};b","nested":{"x":"q\\"}"},"arrUserProofs":[{"authMethodId":"PhoneAppNotification","isDefault":true}]};\n//]]></script>`;
+  const config = sso.parseConfig(html)!;
+  assert.equal(config.pgid, "ConvergedTFA");
+  assert.equal(config.sFT, "a};b");
+  assert.equal(config.arrUserProofs[0].authMethodId, "PhoneAppNotification");
+  assert.equal(sso.parseConfig("<html>nothing</html>"), undefined);
+  const form = sso.parseForm(`<form method="POST" name="hiddenform" action="https://vpn.example.edu/+CSCOE+/saml/sp/acs?tgname=A&amp;b=1">
+<input type="hidden" name="SAMLResponse" value="PHNhbWw+&#x2b;x==" /><input type='hidden' value='ctx=1' name='RelayState'/><input type="submit" value="Go"/></form>`)!;
+  assert.equal(form.action, "https://vpn.example.edu/+CSCOE+/saml/sp/acs?tgname=A&b=1");
+  assert.deepEqual(form.fields, { SAMLResponse: "PHNhbWw++x==", RelayState: "ctx=1" });
+  assert.equal(sso.parseForm("<p>no form</p>"), undefined);
+});
+
+test("cookie jar keeps cookies to their own site and saves only lasting Microsoft ones", () => {
+  const jar = new sso.Jar();
+  jar.store("login.microsoftonline.com", "ESTSAUTHPERSISTENT=keep; domain=.login.microsoftonline.com; expires=Fri, 01-Jan-2100 00:00:00 GMT; path=/; secure");
+  jar.store("login.microsoftonline.com", "esctx=temp; path=/; secure");
+  jar.store("vpn.example.edu", "acSamlv2Token=tok; path=/; secure");
+  jar.store("vpn.example.edu", "evil=1; domain=login.microsoftonline.com");
+  assert.equal(jar.header("login.microsoftonline.com"), "ESTSAUTHPERSISTENT=keep; esctx=temp");
+  assert.equal(jar.get("vpn.example.edu", "acSamlv2Token"), "tok");
+  assert.equal(jar.get("login.microsoftonline.com", "acSamlv2Token"), undefined);
+  assert.equal(jar.exportSession(), "ESTSAUTHPERSISTENT=keep");
+  jar.store("login.microsoftonline.com", "esctx=; expires=Thu, 01-Jan-1970 00:00:00 GMT");
+  assert.equal(jar.header("login.microsoftonline.com"), "ESTSAUTHPERSISTENT=keep");
+  const restored = new sso.Jar();
+  restored.importSession(jar.exportSession());
+  assert.equal(restored.header("login.microsoftonline.com"), "ESTSAUTHPERSISTENT=keep");
+  assert.equal(restored.header("example.com"), "");
+});
+
+test("UCF VPN settings are top-level config keys", () => {
+  const config = structuredClone(DEFAULTS);
+  setKey(config, "ucfVpnUser", "ab123456@ucf.edu");
+  setKey(config, "ucfVpnGroup", "UCF Students");
+  assert.equal(config.ucfVpnUser, "ab123456@ucf.edu");
+  assert.equal(config.ucfVpnGroup, "UCF Students");
+  assert.throws(() => setKey(config, "ucfVpnHost", "https://bad/host"), /host name/);
+  assert.equal(config.ucfVpnMode, "tunnel");
+  setKey(config, "ucfVpnMode", "proxy");
+  assert.equal(config.ucfVpnMode, "proxy");
+  assert.throws(() => setKey(config, "ucfVpnMode", "socks"), /tunnel or proxy/);
+});
+
+test("ssh goes through the campus proxy only while one is running", () => {
+  delete process.env.LABGATE_SSH_PROXY;
+  assert.ok(!sshArgv("newton").some((word) => word.startsWith("ProxyCommand=")));
+  process.env.LABGATE_SSH_PROXY = "/usr/bin/nc -X 5 -x 127.0.0.1:11080 %h %p";
+  assert.ok(sshArgv("newton").includes("ProxyCommand=/usr/bin/nc -X 5 -x 127.0.0.1:11080 %h %p"));
+  delete process.env.LABGATE_SSH_PROXY;
+});

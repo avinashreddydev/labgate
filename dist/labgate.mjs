@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { existsSync as existsSync3, readFileSync as readFileSync2 } from "node:fs";
+import { existsSync as existsSync3, readFileSync as readFileSync3 } from "node:fs";
 
 // src/config.ts
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -50,10 +50,10 @@ function run(program, args) {
   return result.status ?? 1;
 }
 var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-async function waitFor(probe, timeoutMs, everyMs = 2e3) {
+async function waitFor(probe2, timeoutMs, everyMs = 2e3) {
   const deadline = Date.now() + timeoutMs;
   for (; ; ) {
-    const value = await probe();
+    const value = await probe2();
     if (value !== void 0) return value;
     if (Date.now() + everyMs > deadline) return void 0;
     await sleep(everyMs);
@@ -101,8 +101,12 @@ var DEFAULTS = {
     newton: cluster("ucf", "newton.ist.ucf.edu"),
     eustis: cluster("ucf", "eustis.eecs.ucf.edu")
   },
-  ucfVpnHost: "secure.vpn.ucf.edu"
+  ucfVpnHost: "secure.vpn.ucf.edu",
+  ucfVpnUser: "",
+  ucfVpnGroup: "",
+  ucfVpnMode: "tunnel"
 };
+var TOP_LEVEL = ["ucfVpnHost", "ucfVpnUser", "ucfVpnGroup"];
 var configPath = () => process.env.LABGATE_CONFIG ?? join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "labgate", "config.json");
 function loadConfig() {
   const path = configPath();
@@ -114,7 +118,8 @@ function loadConfig() {
     throw new Fail(`Cannot read ${path}: ${error.message}`);
   }
   const config2 = structuredClone(DEFAULTS);
-  config2.ucfVpnHost = saved.ucfVpnHost ?? config2.ucfVpnHost;
+  for (const key of TOP_LEVEL) config2[key] = saved[key] ?? config2[key];
+  if (saved.ucfVpnMode === "proxy" || saved.ucfVpnMode === "tunnel") config2.ucfVpnMode = saved.ucfVpnMode;
   for (const [name, value] of Object.entries(saved.clusters ?? {})) {
     config2.clusters[name] = { ...config2.clusters[name] ?? cluster("ucf", ""), ...value };
   }
@@ -134,35 +139,31 @@ function getCluster(config2, name) {
   return found;
 }
 function setKey(config2, key, value) {
-  if (key === "ucfVpnHost") {
-    config2.ucfVpnHost = value;
+  if (key === "ucfVpnMode") {
+    if (value !== "tunnel" && value !== "proxy") throw new Fail("ucfVpnMode must be tunnel or proxy");
+    config2.ucfVpnMode = value;
+    return;
+  }
+  const topLevel = TOP_LEVEL.find((name2) => name2 === key);
+  if (topLevel) {
+    if (topLevel === "ucfVpnHost" && !/^[A-Za-z0-9.-]+$/.test(value)) throw new Fail("ucfVpnHost must be a host name, such as secure.vpn.ucf.edu");
+    config2[topLevel] = value;
     return;
   }
   const [name, field] = key.split(".");
   const fields = ["vpn", "host", "user", "codeDir", "python", "prelude"];
   if (!name || !field || !fields.includes(field)) {
-    throw new Fail(`Use CLUSTER.FIELD with one of: ${fields.join(", ")}; or ucfVpnHost`);
+    throw new Fail(`Use CLUSTER.FIELD with one of: ${fields.join(", ")}; or ${TOP_LEVEL.join(", ")}, ucfVpnMode`);
   }
   if (field === "vpn" && value !== "uf" && value !== "ucf") throw new Fail("vpn must be uf or ucf");
   const target2 = config2.clusters[name] ??= cluster("ucf", "");
   target2[field] = value;
 }
 
-// src/ssh.ts
-import { chmodSync, mkdirSync as mkdirSync2, writeFileSync as writeFileSync2 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { join as join2 } from "node:path";
+// src/keychain.ts
 var KEYCHAIN_SERVICE = "labgate";
-var ASKPASS = `#!/bin/sh
-# Answers SSH password prompts from the macOS Keychain. Every other prompt (Duo, host keys) goes to the terminal.
-case "$1" in
-  *[Pp]assword*) exec /usr/bin/security find-generic-password -s ${KEYCHAIN_SERVICE} -a "$LABGATE_ASKPASS_ACCOUNT" -w ;;
-esac
-printf '%s' "$1" > /dev/tty
-IFS= read -r reply < /dev/tty
-printf '%s
-' "$reply"
-`;
+var UCF_VPN_ACCOUNT = "vpn-ucf";
+var UCF_VPN_SESSION = "vpn-ucf-session";
 function hasSavedPassword(name) {
   return process.platform === "darwin" && capture("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name]).code === 0;
 }
@@ -173,11 +174,601 @@ function savePassword(name) {
 function clearPassword(name) {
   return capture("security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name]).code === 0;
 }
+function readSecret(name) {
+  const result = capture("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"]);
+  return result.code === 0 ? result.out.replace(/\n$/, "") : void 0;
+}
+function writeSecret(name, value) {
+  if (process.platform !== "darwin" || !/^[\x21\x23-\x5b\x5d-\x7e]+$/.test(value)) return false;
+  const command = `add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${name} -l "labgate ${name}" -w "${value}"
+`;
+  return capture("security", ["-i"], { input: command }).code === 0;
+}
+
+// src/ssh.ts
+import { chmodSync, mkdirSync as mkdirSync3, writeFileSync as writeFileSync2 } from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { join as join3 } from "node:path";
+
+// src/vpn.ts
+import { spawnSync as spawnSync2 } from "node:child_process";
+import { existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync2 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { dirname as dirname2, join as join2 } from "node:path";
+
+// src/sso.ts
+var CLIENT_VERSION = "5.1.2.42";
+var CLIENT_AGENT = `AnyConnect Darwin_arm64 ${CLIENT_VERSION}`;
+var CLIENT_VERSION_STRING = CLIENT_VERSION;
+var BROWSER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
+var MICROSOFT_HOST = "login.microsoftonline.com";
+var USE_CLIENT = "To sign in through the Cisco window instead, run: lg vpn ucf up --client";
+var NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+function decodeEntities(text) {
+  return text.replace(/&(#x[0-9a-f]+|#\d+|\w+);/gi, (whole, code) => {
+    if (code[0] !== "#") return NAMED[code.toLowerCase()] ?? whole;
+    return String.fromCodePoint(code[1].toLowerCase() === "x" ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10));
+  });
+}
+var encodeEntities = (text) => text.replace(/[&<>"]/g, (char) => `&#${char.charCodeAt(0)};`);
+var Jar = class {
+  cookies = [];
+  /** Record one Set-Cookie header received from `host`. */
+  store(host, header) {
+    const [pair, ...attributes] = header.split(";");
+    const equals = pair.indexOf("=");
+    if (equals < 1) return;
+    const name = pair.slice(0, equals).trim();
+    const value = pair.slice(equals + 1).trim();
+    let domain = host.toLowerCase();
+    let persistent = false;
+    let expired = false;
+    for (const attribute of attributes) {
+      const [key, ...rest] = attribute.split("=");
+      const text = rest.join("=").trim();
+      switch (key.trim().toLowerCase()) {
+        case "domain":
+          if (text) domain = text.replace(/^\./, "").toLowerCase();
+          break;
+        case "max-age":
+          persistent = true;
+          expired ||= Number(text) <= 0;
+          break;
+        case "expires":
+          persistent = true;
+          expired ||= Date.parse(text) <= Date.now();
+          break;
+      }
+    }
+    if (!matches(host.toLowerCase(), domain)) return;
+    this.cookies = this.cookies.filter((cookie) => !(cookie.name === name && cookie.domain === domain));
+    if (!expired && value) this.cookies.push({ name, value, domain, persistent });
+  }
+  header(host) {
+    return this.cookies.filter((cookie) => matches(host.toLowerCase(), cookie.domain)).map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
+  }
+  get(host, name) {
+    return this.cookies.find((cookie) => cookie.name === name && matches(host.toLowerCase(), cookie.domain))?.value;
+  }
+  /** The Microsoft cookies a browser would keep, as one line for the Keychain. */
+  exportSession() {
+    return this.cookies.filter((cookie) => cookie.persistent && matches(MICROSOFT_HOST, cookie.domain)).map((cookie) => `${cookie.name}=${cookie.value}`).join("|");
+  }
+  importSession(saved) {
+    for (const pair of saved.split("|")) {
+      const equals = pair.indexOf("=");
+      if (equals > 0) this.cookies.push({ name: pair.slice(0, equals), value: pair.slice(equals + 1), domain: MICROSOFT_HOST, persistent: true });
+    }
+  }
+};
+function matches(host, domain) {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+async function send(jar, url, request = {}) {
+  let { method = "GET", body, headers = {} } = request;
+  for (let hop = 0; hop < 12; hop++) {
+    const target2 = new URL(url);
+    if (target2.protocol !== "https:") throw new Fail(`Sign-in was redirected to an address that is not HTTPS (${target2.host})`);
+    const cookie = jar.header(target2.hostname);
+    let response;
+    try {
+      response = await fetch(target2, {
+        method,
+        body,
+        redirect: "manual",
+        signal: AbortSignal.timeout(3e4),
+        headers: { "User-Agent": BROWSER_AGENT, Accept: "*/*", ...headers, ...cookie ? { Cookie: cookie } : {} }
+      });
+    } catch (error) {
+      throw new Fail(`Cannot reach ${target2.host}: ${error.message}`);
+    }
+    for (const header of response.headers.getSetCookie()) jar.store(target2.hostname, header);
+    const location = response.headers.get("location");
+    if (response.status >= 300 && response.status < 400 && location) {
+      url = new URL(location, target2).href;
+      if (response.status !== 307 && response.status !== 308) {
+        method = "GET";
+        body = void 0;
+        headers = {};
+      }
+      continue;
+    }
+    return { url, status: response.status, text: await response.text() };
+  }
+  throw new Fail("Sign-in redirected too many times");
+}
+var postForm = (jar, url, fields) => send(jar, url, { method: "POST", body: new URLSearchParams(fields).toString(), headers: { "Content-Type": "application/x-www-form-urlencoded" } });
+function tag(xml, name) {
+  const match = new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`).exec(xml);
+  return match ? decodeEntities(match[1].trim()) : void 0;
+}
+var envelope = (type, inner) => `<?xml version="1.0" encoding="UTF-8"?><config-auth client="vpn" type="${type}" aggregate-auth-version="2"><version who="vpn">${CLIENT_VERSION}</version><device-id>mac-intel</device-id>${inner}</config-auth>`;
+function initRequest(gateway2, group) {
+  return envelope(
+    "init",
+    `<capabilities><auth-method>single-sign-on-v2</auth-method></capabilities>` + (group ? `<group-select>${encodeEntities(group)}</group-select>` : "") + `<group-access>https://${encodeEntities(gateway2)}</group-access>`
+  );
+}
+function parseAuthRequest(xml) {
+  const loginUrl = tag(xml, "sso-v2-login");
+  const opaque = /<opaque[\s\S]*?<\/opaque>/.exec(xml)?.[0];
+  if (!loginUrl || !opaque) {
+    const reason = tag(xml, "error") ?? tag(xml, "message");
+    throw new Fail(`The VPN gateway did not offer browser-free sign-in${reason ? `: ${reason}` : ""}. ${USE_CLIENT}`);
+  }
+  return { loginUrl, opaque, tokenCookie: tag(xml, "sso-v2-token-cookie-name") ?? "acSamlv2Token" };
+}
+function authReply(opaque, token) {
+  return envelope("auth-reply", `<session-token/><session-id/>${opaque}<auth><sso-token>${encodeEntities(token)}</sso-token></auth>`);
+}
+function parseSessionToken(xml) {
+  const token = tag(xml, "session-token");
+  if (!token) throw new Fail(`The VPN gateway refused the sign-in: ${tag(xml, "error") ?? tag(xml, "message") ?? "no session was issued"}`);
+  return token;
+}
+async function gateway(jar, host, body) {
+  const page = await send(jar, `https://${host}/`, {
+    method: "POST",
+    body,
+    headers: { "User-Agent": CLIENT_AGENT, "X-Aggregate-Auth": "1", "X-Transcend-Version": "1", "Content-Type": "application/x-www-form-urlencoded" }
+  });
+  if (page.status !== 200) throw new Fail(`The VPN gateway answered HTTP ${page.status}`);
+  return page.text;
+}
+function parseConfig(html) {
+  const marker = html.indexOf("$Config=");
+  if (marker < 0) return void 0;
+  const from = marker + "$Config=".length;
+  let depth = 0;
+  let inString = false;
+  for (let index = from; index < html.length; index++) {
+    const char = html[index];
+    if (inString) {
+      if (char === "\\") index++;
+      else if (char === '"') inString = false;
+    } else if (char === '"') inString = true;
+    else if (char === "{") depth++;
+    else if (char === "}" && --depth === 0) {
+      try {
+        return JSON.parse(html.slice(from, index + 1));
+      } catch {
+        return void 0;
+      }
+    }
+  }
+  return void 0;
+}
+function parseForm(html) {
+  const attribute = (element, name) => {
+    const match = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(element);
+    return match ? decodeEntities(match[1] ?? match[2]) : void 0;
+  };
+  const form = /<form\b[^>]*>/i.exec(html);
+  const action = form && attribute(form[0], "action");
+  if (!action) return void 0;
+  const fields = {};
+  for (const input of html.matchAll(/<input\b[^>]*>/gi)) {
+    const name = attribute(input[0], "name");
+    if (name) fields[name] = attribute(input[0], "value") ?? "";
+  }
+  return { action, fields };
+}
+function microsoftUrl(address, page) {
+  const url = new URL(String(address), page.url);
+  if (url.protocol !== "https:" || url.hostname !== MICROSOFT_HOST) throw new Fail(`Sign-in pointed to an unexpected address (${url.host}), so it was stopped. ${USE_CLIENT}`);
+  return url.href;
+}
+function plain(html) {
+  return decodeEntities(String(html ?? "").replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+}
+function signInError(config2) {
+  const code = String(config2.sErrorCode ?? "");
+  if (code === "50126") return "Microsoft rejected the saved password. Update it with: lg password set ucf";
+  if (code === "50053") return "Microsoft has locked this account after too many failed sign-ins. Wait, or reset the password at UCF.";
+  if (code === "50034") return "Microsoft does not know this account. Check it with: lg config set ucfVpnUser NID@ucf.edu";
+  const detail = plain(config2.strServiceExceptionMessage ?? config2.sErrTxt ?? config2.strMainMessage);
+  return `Microsoft refused the sign-in${code ? ` (error ${code})` : ""}${detail ? `: ${detail}` : ""}. ${USE_CLIENT}`;
+}
+async function api(jar, url, config2, payload) {
+  const page = await send(jar, url, {
+    method: "POST",
+    body: JSON.stringify(payload),
+    headers: {
+      "Content-Type": "application/json; charset=UTF-8",
+      Accept: "application/json",
+      canary: String(config2.apiCanary ?? ""),
+      "client-request-id": String(config2.correlationId ?? ""),
+      hpgact: String(config2.hpgact ?? ""),
+      hpgid: String(config2.hpgid ?? ""),
+      hpgrequestid: String(config2.sessionId ?? "")
+    }
+  });
+  try {
+    return JSON.parse(page.text);
+  } catch {
+    throw new Fail(`Microsoft's MFA service gave an unreadable answer (HTTP ${page.status}). ${USE_CLIENT}`);
+  }
+}
+var MFA_METHODS = ["PhoneAppNotification", "PhoneAppOTP", "OneWaySMS"];
+async function secondFactor(page, config2, options2) {
+  const proofs = config2.arrUserProofs ?? [];
+  const proof = proofs.find((entry) => entry.isDefault && MFA_METHODS.includes(entry.authMethodId)) ?? proofs.find((entry) => MFA_METHODS.includes(entry.authMethodId));
+  if (!proof) throw new Fail(`This account's MFA method (${proofs.map((entry) => entry.authMethodId).join(", ") || "unknown"}) is not supported here. ${USE_CLIENT}`);
+  const method = proof.authMethodId;
+  const push = method === "PhoneAppNotification";
+  let state = await api(options2.jar, microsoftUrl(config2.urlBeginAuth, page), config2, {
+    AuthMethodId: method,
+    Method: "BeginAuth",
+    ctx: config2.sCtx,
+    flowToken: config2.sFT
+  });
+  if (!state.Success) throw new Fail(`Microsoft could not start MFA: ${state.Message || state.ResultValue || "no reason given"}`);
+  let code = "";
+  if (push) step(state.Entropy ? `Open Microsoft Authenticator and enter ${bold(String(state.Entropy))}` : "Approve the sign-in in Microsoft Authenticator");
+  else code = await ask(method === "OneWaySMS" ? "Code from the text message:" : "Code from your authenticator app:");
+  const deadline = Date.now() + options2.timeoutSeconds * 1e3;
+  for (let poll = 1; ; poll++) {
+    const reply = await api(options2.jar, microsoftUrl(config2.urlEndAuth, page), config2, {
+      AuthMethodId: method,
+      Method: "EndAuth",
+      SessionId: state.SessionId,
+      FlowToken: state.FlowToken,
+      Ctx: state.Ctx,
+      AdditionalAuthData: code,
+      PollCount: poll
+    });
+    state = { ...state, FlowToken: reply.FlowToken || state.FlowToken, Ctx: reply.Ctx || state.Ctx, SessionId: reply.SessionId || state.SessionId };
+    if (reply.Success) break;
+    if (!push || reply.Retry === false) throw new Fail(`MFA was not approved: ${reply.Message || reply.ResultValue || "denied"}`);
+    if (Date.now() > deadline) throw new Fail(`MFA was not approved within ${options2.timeoutSeconds}s`);
+    await sleep(2e3);
+  }
+  return postForm(options2.jar, microsoftUrl(config2.urlPost, page), {
+    type: "22",
+    request: state.Ctx,
+    mfaAuthMethod: method,
+    canary: String(config2.canary ?? ""),
+    otc: code,
+    rememberMFA: "false",
+    login: options2.user,
+    flowToken: state.FlowToken,
+    hpgrequestid: String(config2.sessionId ?? ""),
+    sacxt: "",
+    hideSmsInMfaProofs: "false",
+    i19: "5000"
+  });
+}
+async function microsoft(start, options2) {
+  let page = start;
+  let passwordSent = false;
+  for (let turn = 0; turn < 10; turn++) {
+    const form = parseForm(page.text);
+    if (form?.fields.SAMLResponse) {
+      const action = new URL(form.action, page.url);
+      if (action.hostname !== options2.gateway) throw new Fail(`Microsoft addressed the sign-in to ${action.host}, not the VPN gateway, so it was stopped.`);
+      await postForm(options2.jar, action.href, form.fields);
+      return;
+    }
+    const config2 = parseConfig(page.text);
+    if (!config2) {
+      if (form && Object.keys(form.fields).length) {
+        page = await postForm(options2.jar, microsoftUrl(form.action, page), form.fields);
+        continue;
+      }
+      throw new Fail(`Sign-in stopped at a page lg does not understand (${new URL(page.url).host}). ${USE_CLIENT}`);
+    }
+    const common = { canary: String(config2.canary ?? ""), ctx: String(config2.sCtx ?? ""), flowToken: String(config2.sFT ?? ""), hpgrequestid: String(config2.sessionId ?? "") };
+    switch (config2.pgid) {
+      case "ConvergedSignIn":
+        if (passwordSent) throw new Fail(signInError(config2));
+        passwordSent = true;
+        page = await postForm(options2.jar, microsoftUrl(config2.urlPost, page), {
+          ...common,
+          i13: "0",
+          login: options2.user,
+          loginfmt: options2.user,
+          type: "11",
+          LoginOptions: "3",
+          passwd: options2.password(),
+          ps: "2",
+          NewUser: "1",
+          fspost: "0",
+          i21: "0",
+          CookieDisclosure: "0",
+          IsFidoSupported: "0",
+          isSignupPost: "0",
+          i19: "20000"
+        });
+        break;
+      case "ConvergedTFA":
+        page = await secondFactor(page, config2, options2);
+        break;
+      case "KmsiInterrupt":
+        page = await postForm(options2.jar, microsoftUrl(config2.urlPost, page), { ...common, LoginOptions: "1", type: "28", i19: "3000" });
+        break;
+      case "ConvergedError":
+        throw new Fail(signInError(config2));
+      default:
+        throw new Fail(`Microsoft asked for a step lg cannot do in the terminal (${config2.pgid ?? "unknown page"}). ${USE_CLIENT}`);
+    }
+  }
+  throw new Fail(`Sign-in did not finish. ${USE_CLIENT}`);
+}
+async function sessionCookie(options2) {
+  const request = parseAuthRequest(await gateway(options2.jar, options2.gateway, initRequest(options2.gateway, options2.group)));
+  if (new URL(request.loginUrl).hostname !== options2.gateway) throw new Fail(`The VPN gateway sent sign-in to an unexpected address (${new URL(request.loginUrl).host})`);
+  await microsoft(await send(options2.jar, request.loginUrl), options2);
+  const token = options2.jar.get(options2.gateway, request.tokenCookie);
+  if (!token) throw new Fail(`The VPN gateway did not accept Microsoft's sign-in. ${USE_CLIENT}`);
+  return parseSessionToken(await gateway(options2.jar, options2.gateway, authReply(request.opaque, token)));
+}
+async function probe(gatewayHost, group) {
+  const jar = new Jar();
+  const request = parseAuthRequest(await gateway(jar, gatewayHost, initRequest(gatewayHost, group)));
+  const page = await send(jar, request.loginUrl);
+  const config2 = parseConfig(page.text);
+  if (new URL(page.url).hostname !== MICROSOFT_HOST || config2?.pgid !== "ConvergedSignIn") {
+    throw new Fail(`sign-in page at ${new URL(page.url).host} is not the one lg knows (${config2?.pgid ?? "no page settings"})`);
+  }
+  return tag(request.opaque, "tunnel-group") ?? "default group";
+}
+
+// src/vpn.ts
+var EDUVPN_APP = "/Applications/eduVPN.app";
+var CISCO_APP = "/Applications/Cisco/Cisco Secure Client.app";
+var CISCO_CLI = "/opt/cisco/secureclient/bin/vpn";
+var CAMPUS_LABEL = {
+  uf: "UF eduVPN",
+  ucf: "UCF VPN"
+};
+function openconnectPath() {
+  return ["/opt/homebrew/bin/openconnect", "/usr/local/bin/openconnect"].find((path) => existsSync2(path));
+}
+function ocproxyPath() {
+  return ["/opt/homebrew/bin/ocproxy", "/usr/local/bin/ocproxy"].find((path) => existsSync2(path));
+}
+var PROXY_PORT = 11080;
+var pidFile = () => join2(process.env.LABGATE_HOME ?? join2(homedir2(), ".labgate"), "ucf-openconnect.pid");
+function tunnelPid() {
+  return tunnel()?.pid;
+}
+function tunnel() {
+  let pid;
+  try {
+    pid = Number(readFileSync2(pidFile(), "utf8").trim());
+  } catch {
+    return void 0;
+  }
+  if (!Number.isInteger(pid) || pid <= 1) return void 0;
+  const command = capture("ps", ["-p", String(pid), "-o", "command="]).out;
+  return /openconnect/.test(command) ? { pid, proxy: command.includes("--script-tun") } : void 0;
+}
+function openconnectArgv(program, gateway2, ocproxy) {
+  return [
+    program,
+    "--protocol=anyconnect",
+    "--cookie-on-stdin",
+    "--background",
+    "--quiet",
+    "--syslog",
+    `--pid-file=${pidFile()}`,
+    ...ocproxy ? ["--script-tun", "--script", `${ocproxy} -D ${PROXY_PORT} -k 30`] : [],
+    `--useragent=${CLIENT_AGENT}`,
+    `--version-string=${CLIENT_VERSION_STRING}`,
+    "--os=mac-intel",
+    `https://${gateway2}`
+  ];
+}
+function sshProxyCommand(campus) {
+  return campus === "ucf" && tunnel()?.proxy ? `/usr/bin/nc -X 5 -x 127.0.0.1:${PROXY_PORT} %h %p` : void 0;
+}
+function proxyReachable(host, port) {
+  return capture("/usr/bin/nc", ["-z", "-X", "5", "-x", `127.0.0.1:${PROXY_PORT}`, host, String(port)], { timeoutMs: 8e3 }).code === 0;
+}
+function terminalSignIn(ucf) {
+  return !!ucf && !ucf.useClient && hasSavedPassword(UCF_VPN_ACCOUNT);
+}
+function normalize(raw) {
+  const value = raw.toLowerCase();
+  if (value === "connected") return "connected";
+  if (value === "connecting" || value === "reconnecting") return "connecting";
+  return "disconnected";
+}
+function parseScutilList(out) {
+  const match = /^\*?\s*\((\w+)\)\s+([0-9A-Fa-f-]{36})\s+VPN \(org\.eduvpn\.app[^)]*\)/m.exec(out);
+  return match ? { id: match[2], state: normalize(match[1]) } : void 0;
+}
+function parseSessionExpiry(out) {
+  const match = /sessionExpiresAt\s*:\s*(\d+)/.exec(out);
+  return match ? new Date(Number(match[1]) * 1e3) : void 0;
+}
+function parseCiscoState(out) {
+  const states = [...out.matchAll(/>>\s*state:\s*(\w+)/g)].map((match) => match[1]);
+  return states.length ? normalize(states[states.length - 1]) : void 0;
+}
+function eduvpnService() {
+  return parseScutilList(capture("scutil", ["--nc", "list"]).out);
+}
+function eduvpnExpiry(id) {
+  return parseSessionExpiry(capture("scutil", ["--nc", "show", id]).out);
+}
+function status(campus) {
+  if (process.platform !== "darwin") return { state: "missing", note: "VPN control needs macOS" };
+  if (campus === "uf") {
+    if (!existsSync2(EDUVPN_APP)) return { state: "missing", note: "eduVPN is not installed. Get it from https://www.eduvpn.org/client-apps/" };
+    const service = eduvpnService();
+    if (!service) return { state: "disconnected", note: "eduVPN has no server yet. Add the University of Florida HiPerGator server in the app." };
+    const expiry = eduvpnExpiry(service.id);
+    if (!expiry) return { state: service.state };
+    const when = expiry.toLocaleDateString(void 0, { year: "numeric", month: "short", day: "numeric" });
+    return { state: service.state, note: expiry < /* @__PURE__ */ new Date() ? `authorization ended ${when}, so the app will ask for browser sign-in` : `authorized until ${when}` };
+  }
+  const running = tunnel();
+  if (running) return { state: "connected", note: running.proxy ? `openconnect, SSH only through a proxy on 127.0.0.1:${PROXY_PORT}` : "openconnect" };
+  if (!existsSync2(CISCO_CLI)) {
+    if (openconnectPath()) return { state: "disconnected", note: "openconnect" };
+    return { state: "missing", note: "Cisco Secure Client is not installed. Get it from https://secure.vpn.ucf.edu/" };
+  }
+  const result = capture(CISCO_CLI, ["state"], { timeoutMs: 15e3 });
+  const state = parseCiscoState(result.out);
+  return state ? { state, note: "Cisco Secure Client" } : { state: "disconnected", note: "the Cisco agent did not report a state" };
+}
+function plan(campus, action, gateway2, ucf) {
+  if (campus === "uf") {
+    return action === "up" ? ["scutil --nc start <eduVPN service>", shellJoin(["open", "-a", EDUVPN_APP]), "scutil --nc status <eduVPN service>   # until Connected"] : ["scutil --nc stop <eduVPN service>"];
+  }
+  if (action === "up" && terminalSignIn(ucf)) {
+    const signIn = `# sign in to Microsoft as ${ucf.user || "ucfVpnUser"}: password from the Keychain, MFA on your phone`;
+    const program = openconnectPath() ?? "openconnect";
+    return ucf.mode === "proxy" ? [signIn, shellJoin(openconnectArgv(program, gateway2, ocproxyPath() ?? "ocproxy"))] : ["sudo -v", signIn, shellJoin(["sudo", ...openconnectArgv(program, gateway2)])];
+  }
+  return action === "up" ? [shellJoin(["open", "-a", CISCO_APP]), `${CISCO_CLI} state   # until Connected to ${gateway2}`] : ["kill -INT <openconnect pid>   # when lg opened the tunnel, with sudo in tunnel mode", `${CISCO_CLI} disconnect`];
+}
+async function terminalUp(ucf, options2) {
+  const label = CAMPUS_LABEL.ucf;
+  const program = openconnectPath();
+  if (!program) throw new Fail("Terminal sign-in needs openconnect. Install it with: brew install openconnect");
+  if (!ucf.user) throw new Fail("Set your UCF sign-in name first: lg config set ucfVpnUser NID@ucf.edu");
+  const ocproxy = ucf.mode === "proxy" ? ocproxyPath() : void 0;
+  if (ucf.mode === "proxy") {
+    if (!ocproxy) throw new Fail("Proxy mode needs ocproxy. Install it with: brew install ocproxy");
+    if (capture("/usr/bin/nc", ["-z", "127.0.0.1", String(PROXY_PORT)], { timeoutMs: 3e3 }).code === 0) {
+      throw new Fail(`Port ${PROXY_PORT} on this Mac is already in use, so the SSH proxy cannot start there`);
+    }
+  } else {
+    step(`${label}: openconnect needs sudo to create the tunnel. Your Mac password may be asked for.`);
+    if (run("sudo", ["-v"]) !== 0) throw new Fail("sudo was not authorized, so the tunnel was not opened");
+  }
+  const jar = new Jar();
+  const saved = readSecret(UCF_VPN_SESSION);
+  if (saved) jar.importSession(saved);
+  step(`${label}: signing in to Microsoft as ${ucf.user}`);
+  const cookie = await sessionCookie({
+    gateway: options2.gateway,
+    group: ucf.group,
+    user: ucf.user,
+    timeoutSeconds: options2.timeoutSeconds,
+    jar,
+    password: () => {
+      const password2 = readSecret(UCF_VPN_ACCOUNT);
+      if (!password2) throw new Fail("The saved UCF VPN password could not be read from the Keychain. Save it again: lg password set ucf");
+      return password2;
+    }
+  });
+  const session = jar.exportSession();
+  if (session) writeSecret(UCF_VPN_SESSION, session);
+  mkdirSync2(dirname2(pidFile()), { recursive: true });
+  const [first, ...argv] = ocproxy ? openconnectArgv(program, options2.gateway, ocproxy) : ["sudo", ...openconnectArgv(program, options2.gateway)];
+  const result = spawnSync2(first, argv, { input: `${cookie}
+`, stdio: ["pipe", "inherit", "inherit"] });
+  if (result.error || result.status !== 0) throw new Fail(`openconnect could not open the tunnel${result.error ? `: ${result.error.message}` : ` (exit ${result.status})`}`);
+  const running = await waitFor(() => tunnelPid() ? true : void 0, 15e3, 500);
+  if (!running) throw new Fail(`openconnect started but the tunnel is not running. See: log show --last 2m --predicate 'process == "openconnect"'`);
+}
+async function up(campus, options2) {
+  const label = CAMPUS_LABEL[campus];
+  if (options2.dryRun) {
+    for (const line of plan(campus, "up", options2.gateway, options2.ucf)) console.log(line);
+    return false;
+  }
+  const current = status(campus);
+  if (current.state === "missing") throw new Fail(current.note);
+  if (current.state === "connected") {
+    ok(`${label} is connected`);
+    return false;
+  }
+  if (campus === "uf") {
+    const service = eduvpnService();
+    if (service) {
+      capture("scutil", ["--nc", "start", service.id]);
+      const started = await waitFor(() => status("uf").state !== "disconnected" ? true : void 0, 4e3, 1e3);
+      if (!started) capture("open", ["-a", EDUVPN_APP]);
+    } else {
+      capture("open", ["-a", EDUVPN_APP]);
+    }
+    step(`${label}: turn the connection on in the eduVPN window${current.note ? ` (${current.note})` : ""}`);
+    console.log(dim("  Federated users pick their home institution on the sign-in page, then approve the session."));
+  } else if (terminalSignIn(options2.ucf)) {
+    await terminalUp(options2.ucf, options2);
+    ok(`${label} is connected`);
+    return true;
+  } else {
+    capture("open", ["-a", existsSync2(CISCO_APP) ? CISCO_APP : "Cisco Secure Client"]);
+    step(`${label}: press Connect for ${options2.gateway} and finish UCF sign-in and MFA`);
+  }
+  step(`Waiting up to ${options2.timeoutSeconds}s for the tunnel\u2026`);
+  const connected = await waitFor(() => status(campus).state === "connected" ? true : void 0, options2.timeoutSeconds * 1e3);
+  if (!connected) throw new Fail(`${label} did not connect within ${options2.timeoutSeconds}s. Finish sign-in in the client and run the command again.`);
+  ok(`${label} is connected`);
+  return true;
+}
+function down(campus, options2) {
+  const label = CAMPUS_LABEL[campus];
+  if (options2.dryRun) {
+    for (const line of plan(campus, "down", options2.gateway)) console.log(line);
+    return;
+  }
+  const current = status(campus);
+  if (current.state === "missing") throw new Fail(current.note);
+  if (current.state === "disconnected") {
+    ok(`${label} is already disconnected`);
+    return;
+  }
+  const pid = campus === "ucf" ? tunnelPid() : void 0;
+  if (campus === "uf") {
+    const service = eduvpnService();
+    if (service) capture("scutil", ["--nc", "stop", service.id]);
+  } else if (pid) {
+    try {
+      process.kill(pid, "SIGINT");
+    } catch {
+      step(`${label}: stopping openconnect needs sudo`);
+      run("sudo", ["kill", "-INT", String(pid)]);
+    }
+    for (let wait = 0; wait < 20 && tunnelPid(); wait++) capture("sleep", ["0.5"]);
+  } else {
+    capture(CISCO_CLI, ["disconnect"], { timeoutMs: 3e4 });
+  }
+  if (status(campus).state === "disconnected") ok(`${label} disconnected`);
+  else warn(`${label} is still up. Disconnect it in the client.`);
+}
+
+// src/ssh.ts
+var ASKPASS = `#!/bin/sh
+# Answers SSH password prompts from the macOS Keychain. Every other prompt (Duo, host keys) goes to the terminal.
+case "$1" in
+  *[Pp]assword*) exec /usr/bin/security find-generic-password -s ${KEYCHAIN_SERVICE} -a "$LABGATE_ASKPASS_ACCOUNT" -w ;;
+esac
+printf '%s' "$1" > /dev/tty
+IFS= read -r reply < /dev/tty
+printf '%s
+' "$reply"
+`;
 function useSavedPassword(name) {
   if (!hasSavedPassword(name)) return;
-  const directory = process.env.LABGATE_HOME ?? join2(homedir2(), ".labgate");
-  const script = join2(directory, "askpass.sh");
-  mkdirSync2(directory, { recursive: true });
+  const directory = process.env.LABGATE_HOME ?? join3(homedir3(), ".labgate");
+  const script = join3(directory, "askpass.sh");
+  mkdirSync3(directory, { recursive: true });
   writeFileSync2(script, ASKPASS);
   chmodSync(script, 448);
   process.env.SSH_ASKPASS = script;
@@ -186,6 +777,9 @@ function useSavedPassword(name) {
 }
 function target(name, cluster2) {
   useSavedPassword(name);
+  const proxy = sshProxyCommand(cluster2.vpn);
+  if (proxy) process.env.LABGATE_SSH_PROXY = proxy;
+  else delete process.env.LABGATE_SSH_PROXY;
   if (cluster2.user) return `${cluster2.user}@${cluster2.host}`;
   const resolved = capture("ssh", ["-G", name]).out;
   const hostname = /^hostname (.+)$/m.exec(resolved)?.[1];
@@ -197,9 +791,10 @@ function options() {
     "-o",
     "ControlMaster=auto",
     "-o",
-    `ControlPath=${join2(homedir2(), ".ssh", "labgate-%C")}`,
+    `ControlPath=${join3(homedir3(), ".ssh", "labgate-%C")}`,
     "-o",
     "ControlPersist=8h",
+    ...process.env.LABGATE_SSH_PROXY ? ["-o", `ProxyCommand=${process.env.LABGATE_SSH_PROXY}`] : [],
     // A dead link is noticed within a minute instead of hanging.
     "-o",
     "ServerAliveInterval=15",
@@ -556,118 +1151,8 @@ print("All %d staged-input checks passed" % ${checks.length})
 `;
 }
 
-// src/vpn.ts
-import { existsSync as existsSync2 } from "node:fs";
-var EDUVPN_APP = "/Applications/eduVPN.app";
-var CISCO_APP = "/Applications/Cisco/Cisco Secure Client.app";
-var CISCO_CLI = "/opt/cisco/secureclient/bin/vpn";
-var CAMPUS_LABEL = {
-  uf: "UF eduVPN",
-  ucf: "UCF Cisco Secure Client"
-};
-function normalize(raw) {
-  const value = raw.toLowerCase();
-  if (value === "connected") return "connected";
-  if (value === "connecting" || value === "reconnecting") return "connecting";
-  return "disconnected";
-}
-function parseScutilList(out) {
-  const match = /^\*?\s*\((\w+)\)\s+([0-9A-Fa-f-]{36})\s+VPN \(org\.eduvpn\.app[^)]*\)/m.exec(out);
-  return match ? { id: match[2], state: normalize(match[1]) } : void 0;
-}
-function parseSessionExpiry(out) {
-  const match = /sessionExpiresAt\s*:\s*(\d+)/.exec(out);
-  return match ? new Date(Number(match[1]) * 1e3) : void 0;
-}
-function parseCiscoState(out) {
-  const states = [...out.matchAll(/>>\s*state:\s*(\w+)/g)].map((match) => match[1]);
-  return states.length ? normalize(states[states.length - 1]) : void 0;
-}
-function eduvpnService() {
-  return parseScutilList(capture("scutil", ["--nc", "list"]).out);
-}
-function eduvpnExpiry(id) {
-  return parseSessionExpiry(capture("scutil", ["--nc", "show", id]).out);
-}
-function status(campus) {
-  if (process.platform !== "darwin") return { state: "missing", note: "VPN control needs macOS" };
-  if (campus === "uf") {
-    if (!existsSync2(EDUVPN_APP)) return { state: "missing", note: "eduVPN is not installed. Get it from https://www.eduvpn.org/client-apps/" };
-    const service = eduvpnService();
-    if (!service) return { state: "disconnected", note: "eduVPN has no server yet. Add the University of Florida HiPerGator server in the app." };
-    const expiry = eduvpnExpiry(service.id);
-    if (!expiry) return { state: service.state };
-    const when = expiry.toLocaleDateString(void 0, { year: "numeric", month: "short", day: "numeric" });
-    return { state: service.state, note: expiry < /* @__PURE__ */ new Date() ? `authorization ended ${when}, so the app will ask for browser sign-in` : `authorized until ${when}` };
-  }
-  if (!existsSync2(CISCO_CLI)) return { state: "missing", note: "Cisco Secure Client is not installed. Get it from https://secure.vpn.ucf.edu/" };
-  const result = capture(CISCO_CLI, ["state"], { timeoutMs: 15e3 });
-  const state = parseCiscoState(result.out);
-  return state ? { state } : { state: "disconnected", note: "the Cisco agent did not report a state" };
-}
-function plan(campus, action, gateway) {
-  if (campus === "uf") {
-    return action === "up" ? ["scutil --nc start <eduVPN service>", shellJoin(["open", "-a", EDUVPN_APP]), "scutil --nc status <eduVPN service>   # until Connected"] : ["scutil --nc stop <eduVPN service>"];
-  }
-  return action === "up" ? [shellJoin(["open", "-a", CISCO_APP]), `${CISCO_CLI} state   # until Connected to ${gateway}`] : [`${CISCO_CLI} disconnect`];
-}
-async function up(campus, options2) {
-  const label = CAMPUS_LABEL[campus];
-  if (options2.dryRun) {
-    for (const line of plan(campus, "up", options2.gateway)) console.log(line);
-    return false;
-  }
-  const current = status(campus);
-  if (current.state === "missing") throw new Fail(current.note);
-  if (current.state === "connected") {
-    ok(`${label} is connected`);
-    return false;
-  }
-  if (campus === "uf") {
-    const service = eduvpnService();
-    if (service) {
-      capture("scutil", ["--nc", "start", service.id]);
-      const started = await waitFor(() => status("uf").state !== "disconnected" ? true : void 0, 4e3, 1e3);
-      if (!started) capture("open", ["-a", EDUVPN_APP]);
-    } else {
-      capture("open", ["-a", EDUVPN_APP]);
-    }
-    step(`${label}: turn the connection on in the eduVPN window${current.note ? ` (${current.note})` : ""}`);
-    console.log(dim("  Federated users pick their home institution on the sign-in page, then approve the session."));
-  } else {
-    capture("open", ["-a", existsSync2(CISCO_APP) ? CISCO_APP : "Cisco Secure Client"]);
-    step(`${label}: press Connect for ${options2.gateway} and finish UCF sign-in and MFA`);
-  }
-  step(`Waiting up to ${options2.timeoutSeconds}s for the tunnel\u2026`);
-  const connected = await waitFor(() => status(campus).state === "connected" ? true : void 0, options2.timeoutSeconds * 1e3);
-  if (!connected) throw new Fail(`${label} did not connect within ${options2.timeoutSeconds}s. Finish sign-in in the client and run the command again.`);
-  ok(`${label} is connected`);
-  return true;
-}
-function down(campus, options2) {
-  const label = CAMPUS_LABEL[campus];
-  if (options2.dryRun) {
-    for (const line of plan(campus, "down", options2.gateway)) console.log(line);
-    return;
-  }
-  const current = status(campus);
-  if (current.state === "missing") throw new Fail(current.note);
-  if (current.state === "disconnected") {
-    ok(`${label} is already disconnected`);
-    return;
-  }
-  if (campus === "uf") {
-    const service = eduvpnService();
-    if (service) capture("scutil", ["--nc", "stop", service.id]);
-  } else {
-    capture(CISCO_CLI, ["disconnect"], { timeoutMs: 3e4 });
-  }
-  if (status(campus).state === "disconnected") ok(`${label} disconnected`);
-  else warn(`${label} is still up. Disconnect it in the client.`);
-}
-
 // src/cli.ts
-var VERSION = true ? "0.3.1" : "dev";
+var VERSION = true ? "0.4.0" : "dev";
 var INSTALL_URL = process.env.LABGATE_INSTALL_URL ?? "https://raw.githubusercontent.com/avinashreddydev/labgate/main/install.sh";
 var HELP = `${bold("lg")} ${VERSION} (labgate): campus VPN, SSH, and Slurm jobs from a Mac
 
@@ -679,7 +1164,8 @@ ${bold("Connect")}
   lg up CLUSTER                         VPN up, then open a shared SSH connection
   lg down CLUSTER                       Close the SSH connection and disconnect the VPN
   lg status                             VPN and SSH state for every cluster
-  lg vpn uf|ucf up|down|status          Drive one campus VPN client
+  lg vpn uf|ucf up|down|status          Drive one campus VPN
+  lg password set ucf                   Sign in to the UCF VPN from the terminal, with no sign-in window
   lg ssh CLUSTER [COMMAND...]           Login shell, or run one command
 
 ${bold("Jobs")}
@@ -702,9 +1188,10 @@ ${bold("Flags")}
   --yes           Skip confirmation prompts
   --no-vpn        Skip the VPN step in up
   --timeout SEC   How long to wait for VPN sign-in (default 300)
+  --client        Use the Cisco Secure Client window for UCF even when a VPN password is saved
 
-Clusters: hpg (UF eduVPN), newton and eustis (UCF Cisco Secure Client).`;
-var BOOLEAN_FLAGS = ["dry-run", "yes", "no-vpn", "net", "follow", "remote", "submit", "help", "version"];
+Clusters: hpg (UF eduVPN), newton and eustis (UCF VPN).`;
+var BOOLEAN_FLAGS = ["dry-run", "yes", "no-vpn", "client", "net", "follow", "remote", "submit", "help", "version"];
 var VALUE_FLAGS = ["timeout", "chdir", "dir"];
 var PASSTHROUGH = ["ssh", "recipe"];
 function parseArgs(argv) {
@@ -750,22 +1237,29 @@ function remote(dest, command, args, tty = false) {
   }
   return sshRun(dest, command, tty);
 }
+function ucfSignIn(config2, args) {
+  return { user: config2.ucfVpnUser, group: config2.ucfVpnGroup, mode: config2.ucfVpnMode, useClient: args.flags.has("client") };
+}
+async function loginNodeReachable(cluster2) {
+  return sshProxyCommand(cluster2.vpn) ? proxyReachable(cluster2.host, 22) : tcpReachable(cluster2.host, 22);
+}
 async function up2(name, cluster2, args) {
   const config2 = loadConfig();
-  const dest = target(name, cluster2);
+  let dest = target(name, cluster2);
   const dryRun = args.flags.has("dry-run");
   let newTunnel = false;
   if (!args.flags.has("no-vpn")) {
-    newTunnel = await up(cluster2.vpn, { gateway: config2.ucfVpnHost, timeoutSeconds: timeoutSeconds(args), dryRun });
+    newTunnel = await up(cluster2.vpn, { gateway: config2.ucfVpnHost, timeoutSeconds: timeoutSeconds(args), dryRun, ucf: ucfSignIn(config2, args) });
   }
   if (dryRun) {
     console.log(shellJoin(sshArgv(dest, "hostname")));
     return 0;
   }
+  dest = target(name, cluster2);
   if (newTunnel) closeMaster(dest);
   else if (dropStaleMaster(dest)) warn(`The earlier SSH connection to ${name} had stopped answering, so it was closed`);
   if (!masterAlive(dest)) {
-    const reachable = await waitFor(async () => await tcpReachable(cluster2.host, 22) ? true : void 0, 2e4);
+    const reachable = await waitFor(async () => await loginNodeReachable(cluster2) ? true : void 0, 2e4);
     if (!reachable) throw new Fail(`${cluster2.host}:22 is not reachable. Check the VPN route, then run lg up ${name} again.`);
     step(`Opening SSH to ${dest}. Answer any password or Duo prompt once.`);
   }
@@ -829,6 +1323,20 @@ async function doctor(args) {
     const state = status(campus);
     check(state.state !== "missing", `${CAMPUS_LABEL[campus]}: ${describe(state)}`);
   }
+  if (hasSavedPassword(UCF_VPN_ACCOUNT)) {
+    check(!!openconnectPath(), `UCF terminal sign-in: openconnect ${openconnectPath() ?? "is missing. Install it with: brew install openconnect"}`);
+    if (config2.ucfVpnMode === "proxy") check(!!ocproxyPath(), `UCF proxy mode: ocproxy ${ocproxyPath() ?? "is missing. Install it with: brew install ocproxy"}`);
+    check(!!config2.ucfVpnUser, `UCF terminal sign-in: ${config2.ucfVpnUser ? `signs in as ${config2.ucfVpnUser}` : "no sign-in name. Run: lg config set ucfVpnUser NID@ucf.edu"}`);
+    if (args.flags.has("net")) {
+      try {
+        check(true, `UCF terminal sign-in: gateway and Microsoft sign-in page answer as expected (${await probe(config2.ucfVpnHost, config2.ucfVpnGroup)})`);
+      } catch (error) {
+        check(false, `UCF terminal sign-in: ${error.message}`);
+      }
+    }
+  } else {
+    console.log(dim("UCF sign-in uses the Cisco window. For terminal sign-in: lg config set ucfVpnUser NID@ucf.edu, then lg password set ucf"));
+  }
   console.log(dim(`Config: ${configPath()}${existsSync3(configPath()) ? "" : " (not created yet, using defaults)"}`));
   for (const [name, cluster2] of Object.entries(config2.clusters)) {
     let dest;
@@ -841,7 +1349,7 @@ async function doctor(args) {
     let line = `${name}: ${dest} via ${CAMPUS_LABEL[cluster2.vpn]}`;
     if (masterAlive(dest)) line += ", SSH connected";
     if (args.flags.has("net")) {
-      const reachable = await tcpReachable(cluster2.host, 22);
+      const reachable = await loginNodeReachable(cluster2);
       line += reachable ? ", port 22 reachable" : ", port 22 not reachable from the current network";
     }
     check(true, line);
@@ -873,7 +1381,7 @@ function submit(name, cluster2, args) {
   let input;
   if (!isRemote) {
     if (!existsSync3(script)) throw new Fail(`No local file ${script}. Add --remote for a path on the cluster.`);
-    input = readFileSync2(script, "utf8");
+    input = readFileSync3(script, "utf8");
     if (!input.startsWith("#!")) throw new Fail(`${script} must start with a #! line for sbatch`);
   }
   if (args.flags.has("dry-run")) {
@@ -1004,10 +1512,30 @@ async function recipe(args) {
   if (id) console.log(dim(`Follow it: lg logs ${name} ${id} -f`));
   return result.code;
 }
+function vpnPassword(action, settings) {
+  if (action === "set") {
+    console.log("Type your UCF (Microsoft) sign-in password. It is stored in your macOS login Keychain, not in labgate's files.");
+    if (savePassword(UCF_VPN_ACCOUNT) !== 0) throw new Fail("The password was not saved");
+    clearPassword(UCF_VPN_SESSION);
+    ok("Saved. lg vpn ucf up now signs in from the terminal and opens the tunnel with openconnect.");
+    if (!settings.ucfVpnUser) warn("Set your sign-in name too: lg config set ucfVpnUser NID@ucf.edu");
+    if (!openconnectPath()) warn("openconnect is not installed. Run: brew install openconnect");
+  } else if (action === "clear") {
+    const removed = clearPassword(UCF_VPN_ACCOUNT);
+    clearPassword(UCF_VPN_SESSION);
+    if (removed) ok("Removed the saved UCF VPN password and Microsoft session. UCF sign-in is back in the Cisco window.");
+    else warn("There was no saved UCF VPN password");
+  } else {
+    console.log(`ucf: ${hasSavedPassword(UCF_VPN_ACCOUNT) ? "VPN password saved in the Keychain, terminal sign-in is on" : "no saved VPN password, sign-in uses the Cisco window"}`);
+  }
+  return 0;
+}
 function password(args) {
   const [, action, name] = args.words;
-  if (!["set", "clear", "status"].includes(action)) throw new Fail("Usage: lg password set|clear|status CLUSTER");
-  getCluster(loadConfig(), name);
+  if (!["set", "clear", "status"].includes(action)) throw new Fail("Usage: lg password set|clear|status CLUSTER, or ucf for the UCF VPN sign-in");
+  const settings = loadConfig();
+  if (name === "ucf" && !settings.clusters.ucf) return vpnPassword(action, settings);
+  getCluster(settings, name);
   if (action === "set") {
     console.log(`Type the SSH password for ${name}. It is stored in your macOS login Keychain, not in labgate's files.`);
     if (savePassword(name) !== 0) throw new Fail("The password was not saved");
@@ -1070,10 +1598,11 @@ async function main(argv) {
       if (second !== "uf" && second !== "ucf" || !["up", "down", "status"].includes(action)) {
         throw new Fail("Usage: lg vpn uf|ucf up|down|status");
       }
-      const gateway = loadConfig().ucfVpnHost;
+      const settings = loadConfig();
+      const gateway2 = settings.ucfVpnHost;
       const dryRun = args.flags.has("dry-run");
-      if (action === "up") await up(second, { gateway, timeoutSeconds: timeoutSeconds(args), dryRun });
-      else if (action === "down") down(second, { gateway, dryRun });
+      if (action === "up") await up(second, { gateway: gateway2, timeoutSeconds: timeoutSeconds(args), dryRun, ucf: ucfSignIn(settings, args) });
+      else if (action === "down") down(second, { gateway: gateway2, dryRun });
       else {
         const state = status(second);
         console.log(`${CAMPUS_LABEL[second]}: ${describe(state)}`);

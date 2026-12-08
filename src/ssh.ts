@@ -3,10 +3,10 @@ import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Cluster } from "./config.ts";
+import { hasSavedPassword, KEYCHAIN_SERVICE } from "./keychain.ts";
 import { capture, type Captured, Fail, run } from "./util.ts";
+import { sshProxyCommand } from "./vpn.ts";
 
-// Saved cluster passwords live in the macOS login Keychain, never in labgate's own files.
-const KEYCHAIN_SERVICE = "labgate";
 const ASKPASS = `#!/bin/sh
 # Answers SSH password prompts from the macOS Keychain. Every other prompt (Duo, host keys) goes to the terminal.
 case "$1" in
@@ -16,20 +16,6 @@ printf '%s' "$1" > /dev/tty
 IFS= read -r reply < /dev/tty
 printf '%s\n' "$reply"
 `;
-
-export function hasSavedPassword(name: string): boolean {
-  return process.platform === "darwin" && capture("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name]).code === 0;
-}
-
-/** Ask for the password with the Keychain's own hidden prompt, so it never passes through labgate. */
-export function savePassword(name: string): number {
-  if (process.platform !== "darwin") throw new Fail("Saved passwords use the macOS Keychain");
-  return run("security", ["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", name, "-l", `labgate ${name}`, "-w"]);
-}
-
-export function clearPassword(name: string): boolean {
-  return capture("security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name]).code === 0;
-}
 
 /** Make later ssh calls answer this cluster's password prompt from the Keychain, when one is saved. */
 function useSavedPassword(name: string): void {
@@ -47,6 +33,10 @@ function useSavedPassword(name: string): void {
 /** `user@host`, or the user's own `Host <name>` alias when no login name is configured. */
 export function target(name: string, cluster: Cluster): string {
   useSavedPassword(name);
+  // When the campus VPN runs as a local proxy instead of a system-wide tunnel, SSH has to go through it.
+  const proxy = sshProxyCommand(cluster.vpn);
+  if (proxy) process.env.LABGATE_SSH_PROXY = proxy;
+  else delete process.env.LABGATE_SSH_PROXY;
   if (cluster.user) return `${cluster.user}@${cluster.host}`;
   const resolved = capture("ssh", ["-G", name]).out;
   const hostname = /^hostname (.+)$/m.exec(resolved)?.[1];
@@ -59,6 +49,7 @@ function options(): string[] {
     "-o", "ControlMaster=auto",
     "-o", `ControlPath=${join(homedir(), ".ssh", "labgate-%C")}`,
     "-o", "ControlPersist=8h",
+    ...(process.env.LABGATE_SSH_PROXY ? ["-o", `ProxyCommand=${process.env.LABGATE_SSH_PROXY}`] : []),
     // A dead link is noticed within a minute instead of hanging.
     "-o", "ServerAliveInterval=15",
     "-o", "ServerAliveCountMax=4",

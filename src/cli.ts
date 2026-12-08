@@ -1,10 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
-import { type Campus, type Cluster, configPath, getCluster, loadConfig, saveConfig, setKey } from "./config.ts";
-import { clearPassword, closeMaster, dropStaleMaster, hasSavedPassword, masterAlive, savePassword, sshArgv, sshCapture, sshRun, target } from "./ssh.ts";
+import { type Campus, type Cluster, type Config, configPath, getCluster, loadConfig, saveConfig, setKey } from "./config.ts";
+import { clearPassword, hasSavedPassword, savePassword, UCF_VPN_ACCOUNT, UCF_VPN_SESSION } from "./keychain.ts";
+import { closeMaster, dropStaleMaster, masterAlive, sshArgv, sshCapture, sshRun, target } from "./ssh.ts";
 import {
   ask, bad, bold, capture, confirm, dim, Fail, ok, quote, remotePath, run, shellJoin, step, tcpReachable, waitFor, warn,
 } from "./util.ts";
 import * as recipes from "./recipes.ts";
+import { probe as ssoProbe } from "./sso.ts";
 import * as vpn from "./vpn.ts";
 
 declare const LABGATE_VERSION: string;
@@ -21,7 +23,8 @@ ${bold("Connect")}
   lg up CLUSTER                         VPN up, then open a shared SSH connection
   lg down CLUSTER                       Close the SSH connection and disconnect the VPN
   lg status                             VPN and SSH state for every cluster
-  lg vpn uf|ucf up|down|status          Drive one campus VPN client
+  lg vpn uf|ucf up|down|status          Drive one campus VPN
+  lg password set ucf                   Sign in to the UCF VPN from the terminal, with no sign-in window
   lg ssh CLUSTER [COMMAND...]           Login shell, or run one command
 
 ${bold("Jobs")}
@@ -44,8 +47,9 @@ ${bold("Flags")}
   --yes           Skip confirmation prompts
   --no-vpn        Skip the VPN step in up
   --timeout SEC   How long to wait for VPN sign-in (default 300)
+  --client        Use the Cisco Secure Client window for UCF even when a VPN password is saved
 
-Clusters: hpg (UF eduVPN), newton and eustis (UCF Cisco Secure Client).`;
+Clusters: hpg (UF eduVPN), newton and eustis (UCF VPN).`;
 
 export interface Args {
   words: string[];
@@ -55,7 +59,7 @@ export interface Args {
   values: Record<string, string>;
 }
 
-const BOOLEAN_FLAGS = ["dry-run", "yes", "no-vpn", "net", "follow", "remote", "submit", "help", "version"];
+const BOOLEAN_FLAGS = ["dry-run", "yes", "no-vpn", "client", "net", "follow", "remote", "submit", "help", "version"];
 const VALUE_FLAGS = ["timeout", "chdir", "dir"];
 /** Commands whose arguments belong to another program, so only flags before them are ours. */
 const PASSTHROUGH = ["ssh", "recipe"];
@@ -110,23 +114,34 @@ function remote(dest: string, command: string, args: Args, tty = false): number 
   return sshRun(dest, command, tty);
 }
 
+function ucfSignIn(config: Config, args: Args): vpn.UcfSignIn {
+  return { user: config.ucfVpnUser, group: config.ucfVpnGroup, mode: config.ucfVpnMode, useClient: args.flags.has("client") };
+}
+
+/** Whether the login node answers on port 22, through the campus proxy when the VPN runs as one. */
+async function loginNodeReachable(cluster: Cluster): Promise<boolean> {
+  return vpn.sshProxyCommand(cluster.vpn) ? vpn.proxyReachable(cluster.host, 22) : tcpReachable(cluster.host, 22);
+}
+
 async function up(name: string, cluster: Cluster, args: Args): Promise<number> {
   const config = loadConfig();
-  const dest = target(name, cluster);
+  let dest = target(name, cluster);
   const dryRun = args.flags.has("dry-run");
   let newTunnel = false;
   if (!args.flags.has("no-vpn")) {
-    newTunnel = await vpn.up(cluster.vpn, { gateway: config.ucfVpnHost, timeoutSeconds: timeoutSeconds(args), dryRun });
+    newTunnel = await vpn.up(cluster.vpn, { gateway: config.ucfVpnHost, timeoutSeconds: timeoutSeconds(args), dryRun, ucf: ucfSignIn(config, args) });
   }
   if (dryRun) {
     console.log(shellJoin(sshArgv(dest, "hostname")));
     return 0;
   }
+  // Resolve again: a VPN that came up as a proxy changes how SSH reaches the cluster.
+  dest = target(name, cluster);
   // A shared connection from before the tunnel came up is dead. Reusing it would hang.
   if (newTunnel) closeMaster(dest);
   else if (dropStaleMaster(dest)) warn(`The earlier SSH connection to ${name} had stopped answering, so it was closed`);
   if (!masterAlive(dest)) {
-    const reachable = await waitFor(async () => ((await tcpReachable(cluster.host, 22)) ? true : undefined), 20000);
+    const reachable = await waitFor(async () => ((await loginNodeReachable(cluster)) ? true : undefined), 20000);
     if (!reachable) throw new Fail(`${cluster.host}:22 is not reachable. Check the VPN route, then run lg up ${name} again.`);
     step(`Opening SSH to ${dest}. Answer any password or Duo prompt once.`);
   }
@@ -193,6 +208,20 @@ async function doctor(args: Args): Promise<number> {
     const state = vpn.status(campus);
     check(state.state !== "missing", `${vpn.CAMPUS_LABEL[campus]}: ${describe(state)}`);
   }
+  if (hasSavedPassword(UCF_VPN_ACCOUNT)) {
+    check(!!vpn.openconnectPath(), `UCF terminal sign-in: openconnect ${vpn.openconnectPath() ?? "is missing. Install it with: brew install openconnect"}`);
+    if (config.ucfVpnMode === "proxy") check(!!vpn.ocproxyPath(), `UCF proxy mode: ocproxy ${vpn.ocproxyPath() ?? "is missing. Install it with: brew install ocproxy"}`);
+    check(!!config.ucfVpnUser, `UCF terminal sign-in: ${config.ucfVpnUser ? `signs in as ${config.ucfVpnUser}` : "no sign-in name. Run: lg config set ucfVpnUser NID@ucf.edu"}`);
+    if (args.flags.has("net")) {
+      try {
+        check(true, `UCF terminal sign-in: gateway and Microsoft sign-in page answer as expected (${await ssoProbe(config.ucfVpnHost, config.ucfVpnGroup)})`);
+      } catch (error) {
+        check(false, `UCF terminal sign-in: ${(error as Error).message}`);
+      }
+    }
+  } else {
+    console.log(dim("UCF sign-in uses the Cisco window. For terminal sign-in: lg config set ucfVpnUser NID@ucf.edu, then lg password set ucf"));
+  }
   console.log(dim(`Config: ${configPath()}${existsSync(configPath()) ? "" : " (not created yet, using defaults)"}`));
   for (const [name, cluster] of Object.entries(config.clusters)) {
     let dest: string;
@@ -205,7 +234,7 @@ async function doctor(args: Args): Promise<number> {
     let line = `${name}: ${dest} via ${vpn.CAMPUS_LABEL[cluster.vpn]}`;
     if (masterAlive(dest)) line += ", SSH connected";
     if (args.flags.has("net")) {
-      const reachable = await tcpReachable(cluster.host, 22);
+      const reachable = await loginNodeReachable(cluster);
       line += reachable ? ", port 22 reachable" : ", port 22 not reachable from the current network";
     }
     check(true, line);
@@ -369,10 +398,32 @@ async function recipe(args: Args): Promise<number> {
   return result.code;
 }
 
+/** The UCF VPN sign-in password. Saving it switches `lg vpn ucf up` to terminal sign-in. */
+function vpnPassword(action: string, settings: Config): number {
+  if (action === "set") {
+    console.log("Type your UCF (Microsoft) sign-in password. It is stored in your macOS login Keychain, not in labgate's files.");
+    if (savePassword(UCF_VPN_ACCOUNT) !== 0) throw new Fail("The password was not saved");
+    clearPassword(UCF_VPN_SESSION);
+    ok("Saved. lg vpn ucf up now signs in from the terminal and opens the tunnel with openconnect.");
+    if (!settings.ucfVpnUser) warn("Set your sign-in name too: lg config set ucfVpnUser NID@ucf.edu");
+    if (!vpn.openconnectPath()) warn("openconnect is not installed. Run: brew install openconnect");
+  } else if (action === "clear") {
+    const removed = clearPassword(UCF_VPN_ACCOUNT);
+    clearPassword(UCF_VPN_SESSION);
+    if (removed) ok("Removed the saved UCF VPN password and Microsoft session. UCF sign-in is back in the Cisco window.");
+    else warn("There was no saved UCF VPN password");
+  } else {
+    console.log(`ucf: ${hasSavedPassword(UCF_VPN_ACCOUNT) ? "VPN password saved in the Keychain, terminal sign-in is on" : "no saved VPN password, sign-in uses the Cisco window"}`);
+  }
+  return 0;
+}
+
 function password(args: Args): number {
   const [, action, name] = args.words;
-  if (!["set", "clear", "status"].includes(action)) throw new Fail("Usage: lg password set|clear|status CLUSTER");
-  getCluster(loadConfig(), name);
+  if (!["set", "clear", "status"].includes(action)) throw new Fail("Usage: lg password set|clear|status CLUSTER, or ucf for the UCF VPN sign-in");
+  const settings = loadConfig();
+  if (name === "ucf" && !settings.clusters.ucf) return vpnPassword(action, settings);
+  getCluster(settings, name);
   if (action === "set") {
     console.log(`Type the SSH password for ${name}. It is stored in your macOS login Keychain, not in labgate's files.`);
     if (savePassword(name) !== 0) throw new Fail("The password was not saved");
@@ -431,9 +482,10 @@ export async function main(argv: string[]): Promise<number> {
       if ((second !== "uf" && second !== "ucf") || !["up", "down", "status"].includes(action)) {
         throw new Fail("Usage: lg vpn uf|ucf up|down|status");
       }
-      const gateway = loadConfig().ucfVpnHost;
+      const settings = loadConfig();
+      const gateway = settings.ucfVpnHost;
       const dryRun = args.flags.has("dry-run");
-      if (action === "up") await vpn.up(second, { gateway, timeoutSeconds: timeoutSeconds(args), dryRun });
+      if (action === "up") await vpn.up(second, { gateway, timeoutSeconds: timeoutSeconds(args), dryRun, ucf: ucfSignIn(settings, args) });
       else if (action === "down") vpn.down(second, { gateway, dryRun });
       else {
         const state = vpn.status(second);

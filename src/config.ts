@@ -21,6 +21,15 @@ export interface Cluster {
 export interface Config {
   clusters: Record<string, Cluster>;
   ucfVpnHost: string;
+  /** Microsoft sign-in name for the UCF VPN, such as NID@ucf.edu. Used by terminal sign-in. */
+  ucfVpnUser: string;
+  /** UCF VPN group, such as "UCF Students". Empty means the gateway's default. */
+  ucfVpnGroup: string;
+  /**
+   * How terminal sign-in carries traffic. "tunnel" is a system-wide VPN and needs sudo.
+   * "proxy" needs no sudo and carries only lg's SSH connections, leaving other traffic on its normal route.
+   */
+  ucfVpnMode: "tunnel" | "proxy";
 }
 
 const cluster = (vpn: Campus, host: string): Cluster => ({
@@ -34,7 +43,12 @@ export const DEFAULTS: Config = {
     eustis: cluster("ucf", "eustis.eecs.ucf.edu"),
   },
   ucfVpnHost: "secure.vpn.ucf.edu",
+  ucfVpnUser: "",
+  ucfVpnGroup: "",
+  ucfVpnMode: "tunnel",
 };
+
+const TOP_LEVEL = ["ucfVpnHost", "ucfVpnUser", "ucfVpnGroup"] as const;
 
 export const configPath = () =>
   process.env.LABGATE_CONFIG ?? join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "labgate", "config.json");
@@ -49,7 +63,8 @@ export function loadConfig(): Config {
     throw new Fail(`Cannot read ${path}: ${(error as Error).message}`);
   }
   const config = structuredClone(DEFAULTS);
-  config.ucfVpnHost = saved.ucfVpnHost ?? config.ucfVpnHost;
+  for (const key of TOP_LEVEL) config[key] = saved[key] ?? config[key];
+  if (saved.ucfVpnMode === "proxy" || saved.ucfVpnMode === "tunnel") config.ucfVpnMode = saved.ucfVpnMode;
   for (const [name, value] of Object.entries(saved.clusters ?? {})) {
     config.clusters[name] = { ...(config.clusters[name] ?? cluster("ucf", "")), ...value };
   }
@@ -70,16 +85,23 @@ export function getCluster(config: Config, name: string | undefined): Cluster {
   return found;
 }
 
-/** Set `hpg.user`, `hpg.codeDir`, `ucfVpnHost`, and so on. */
+/** Set `hpg.user`, `hpg.codeDir`, `ucfVpnUser`, and so on. */
 export function setKey(config: Config, key: string, value: string): void {
-  if (key === "ucfVpnHost") {
-    config.ucfVpnHost = value;
+  if (key === "ucfVpnMode") {
+    if (value !== "tunnel" && value !== "proxy") throw new Fail("ucfVpnMode must be tunnel or proxy");
+    config.ucfVpnMode = value;
+    return;
+  }
+  const topLevel = TOP_LEVEL.find((name) => name === key);
+  if (topLevel) {
+    if (topLevel === "ucfVpnHost" && !/^[A-Za-z0-9.-]+$/.test(value)) throw new Fail("ucfVpnHost must be a host name, such as secure.vpn.ucf.edu");
+    config[topLevel] = value;
     return;
   }
   const [name, field] = key.split(".");
   const fields = ["vpn", "host", "user", "codeDir", "python", "prelude"];
   if (!name || !field || !fields.includes(field)) {
-    throw new Fail(`Use CLUSTER.FIELD with one of: ${fields.join(", ")}; or ucfVpnHost`);
+    throw new Fail(`Use CLUSTER.FIELD with one of: ${fields.join(", ")}; or ${TOP_LEVEL.join(", ")}, ucfVpnMode`);
   }
   if (field === "vpn" && value !== "uf" && value !== "ucf") throw new Fail("vpn must be uf or ucf");
   const target = (config.clusters[name] ??= cluster("ucf", ""));
