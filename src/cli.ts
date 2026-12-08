@@ -4,6 +4,7 @@ import { closeMaster, masterAlive, sshArgv, sshCapture, sshRun, target } from ".
 import {
   ask, bad, bold, capture, confirm, dim, Fail, ok, quote, remotePath, run, shellJoin, step, tcpReachable, waitFor, warn,
 } from "./util.ts";
+import * as recipes from "./recipes.ts";
 import * as vpn from "./vpn.ts";
 
 declare const LABGATE_VERSION: string;
@@ -28,9 +29,10 @@ ${bold("Jobs")}
   lg submit CLUSTER SCRIPT [--chdir DIR] [--remote] [-- SBATCH_ARGS...]
   lg logs CLUSTER JOBID [-f]            Print or follow the job's output file
   lg cancel CLUSTER JOBID
-  lg recipe CLUSTER [--dir DIR] [--submit] ARGS...
-                                        Run ModelRecipes recipe.py on the cluster.
-                                        With plan-train, --submit runs the planned sbatch.
+  lg recipe list | show PROFILE         Serving and training launch profiles
+  lg recipe plan-serve|plan-train PROFILE ... [--check] [--submit]
+                                        Render the launch command. --check verifies staged
+                                        inputs on the cluster. --submit runs the sbatch.
 
 ${bold("Other")}
   lg config [set KEY VALUE]             Show or change settings, such as hpg.user
@@ -66,7 +68,7 @@ export function parseArgs(argv: string[]): Args {
       break;
     }
     const name = word === "-f" ? "follow" : word === "-h" ? "help" : word.startsWith("--") ? word.slice(2) : "";
-    // After `ssh CLUSTER` or `recipe CLUSTER`, unknown flags pass through to the remote program.
+    // After `ssh CLUSTER` or `recipe COMMAND`, unknown flags belong to that command.
     const passthrough = PASSTHROUGH.includes(args.words[0]) && args.words.length >= 2;
     if (BOOLEAN_FLAGS.includes(name) && !(passthrough && (name === "help" || name === "version" || name === "follow"))) {
       args.flags.add(name);
@@ -215,7 +217,7 @@ async function setup(): Promise<number> {
     cluster.user = await ask(`${bold(name)} (${cluster.host}) username:`, cluster.user);
   }
   const hpg = config.clusters.hpg;
-  if (hpg) hpg.recipesDir = await ask("ModelRecipes checkout on HiPerGator:", hpg.recipesDir);
+  if (hpg) hpg.codeDir = await ask("Training code directory on HiPerGator (optional):", hpg.codeDir);
   saveConfig(config);
   ok(`Saved ${configPath()}`);
   console.log(`Next: ${bold("lg doctor")} then ${bold("lg up hpg")}`);
@@ -258,34 +260,103 @@ function logs(name: string, cluster: Cluster, args: Args): number {
   return remote(target(name, cluster), command, args);
 }
 
-async function recipe(name: string, cluster: Cluster, args: Args): Promise<number> {
-  const recipeArgs = [...args.words.slice(2), ...args.rest];
-  if (!recipeArgs.length) throw new Fail("Usage: lg recipe CLUSTER [--dir DIR] [--submit] list|show|plan-train|plan-serve ...");
-  const dest = target(name, cluster);
-  const prefix = `${cluster.prelude ? `${cluster.prelude} && ` : ""}cd ${remotePath(args.values.dir ?? cluster.recipesDir)} && `;
-  const python = shellJoin([cluster.python, "recipe.py"]);
-  if (!args.flags.has("submit")) return remote(dest, `${prefix}${python} ${shellJoin(recipeArgs)}`, args);
+const RECIPE_VALUES = [
+  "model", "image", "sglang-source", "port", "context-length", "container-tmp", "dataset", "output", "slime-source",
+  "account", "qos", "walltime", "final-save-buffer", "reward", "draft", "stage-model", "name",
+];
+const RECIPE_USAGE = `Usage:
+  lg recipe list
+  lg recipe show PROFILE
+  lg recipe [CLUSTER] plan-serve PROFILE --model DIR --image SIF [--sglang-source DIR] [--port N]
+            [--context-length N] [--container-tmp DIR] [--check] [--shell]
+  lg recipe [CLUSTER] plan-train PROFILE --model DIR --dataset DIR --output DIR --image SIF --slime-source DIR
+            [--account A] [--qos Q] [--walltime T] [--final-save-buffer SEC] [--reward SPEC] [--draft DIR]
+            [--stage-model auto|0|1] [--dir CODE_DIR] [--check] [--shell] [--submit]
+  lg recipe [CLUSTER] plan-env swarm|orchestrator|subagents --name NAME [--dir CODE_DIR]
+Paths are absolute paths on the cluster. CLUSTER defaults to hpg.`;
 
-  if (recipeArgs[0] !== "plan-train") throw new Fail("--submit works with plan-train, which renders an sbatch command");
-  const planArgs = recipeArgs.filter((word) => word !== "--shell");
-  if (!planArgs.includes("--check")) planArgs.push("--check");
-  const planCommand = `${prefix}${python} ${shellJoin([...planArgs, "--shell"])}`;
-  if (args.flags.has("dry-run")) {
-    console.log(shellJoin(sshArgv(dest, planCommand)));
-    console.log(dim("# then, after you confirm, the sbatch line that prints"));
+export function recipeOptions(words: string[]) {
+  const positional: string[] = [];
+  const options: recipes.Options = {};
+  const flags = new Set<string>();
+  for (let index = 0; index < words.length; index++) {
+    const word = words[index];
+    const [name, inline] = word.startsWith("--") ? word.slice(2).split(/=(.*)/s) : [""];
+    if (name === "check" || name === "shell") flags.add(name);
+    else if (RECIPE_VALUES.includes(name)) {
+      const value = inline ?? words[++index];
+      if (value === undefined) throw new Fail(`--${name} needs a value`);
+      options[name] = value;
+    } else if (word.startsWith("-")) throw new Fail(`Unknown recipe flag ${word}\n${RECIPE_USAGE}`);
+    else positional.push(word);
+  }
+  return { positional, options, flags };
+}
+
+/** Where the training code lives on the cluster, as an absolute path. */
+function codeRoot(name: string, cluster: Cluster, args: Args): string {
+  const dir = args.values.dir ?? cluster.codeDir;
+  if (!dir) throw new Fail(`Say where the training code lives on ${name}: lg config set ${name}.codeDir /path/on/cluster, or pass --dir`);
+  if (dir.startsWith("/")) return dir.length > 1 ? dir.replace(/\/+$/, "") : dir;
+  if (args.flags.has("dry-run")) return dir;
+  const result = sshCapture(target(name, cluster), `cd ${remotePath(dir)} && pwd -P`);
+  if (result.code !== 0) throw new Fail(`Cannot open ${dir} on ${name}.\n${result.err.trim()}`);
+  return result.out.trim();
+}
+
+async function recipe(args: Args): Promise<number> {
+  const settings = loadConfig();
+  const words = [...args.words.slice(1), ...args.rest];
+  const name = words[0] in settings.clusters ? words.shift()! : "hpg";
+  const command = words.shift();
+  const { positional, options, flags } = recipeOptions(words);
+  const dryRun = args.flags.has("dry-run");
+  const submit = args.flags.has("submit");
+
+  if (command === "list") {
+    for (const [profile, value] of Object.entries(recipes.PROFILES)) {
+      console.log(`${profile.padEnd(26)}${value.model.padEnd(10)}${value.workflow.padEnd(19)}${value.gpus} GPU`);
+    }
     return 0;
   }
-  const planned = sshCapture(dest, planCommand);
-  const line = planned.out.trim();
-  if (planned.code !== 0 || !/^env .*\bsbatch\b/.test(line) || line.includes("\n")) {
-    throw new Fail(`recipe.py did not return an sbatch command.\n${(planned.err || planned.out).trim()}`);
+  if (command === "show") {
+    const profile = recipes.PROFILES[positional[0]];
+    if (!profile) throw new Fail(`Unknown profile. Choose one of: ${Object.keys(recipes.PROFILES).join(", ")}`);
+    console.log(JSON.stringify(profile, null, 2));
+    return 0;
   }
-  console.log(`${bold("Planned on")} ${name}:\n${line}\n`);
+  const cluster = getCluster(settings, name);
+  if (command === "plan-env") {
+    console.log(JSON.stringify(recipes.environmentPlan(positional[0], options.name, codeRoot(name, cluster, args)), null, 2));
+    return 0;
+  }
+  if (command !== "plan-serve" && command !== "plan-train") throw new Fail(RECIPE_USAGE);
+  if (submit && command !== "plan-train") {
+    throw new Fail("--submit works with plan-train. A plan-serve command runs inside a GPU allocation you already hold.");
+  }
+  const { plan, checks } = command === "plan-serve"
+    ? recipes.servingPlan(positional[0], options)
+    : recipes.trainingPlan(positional[0], options, codeRoot(name, cluster, args));
+  const line = recipes.planAsShell(plan);
+
+  if (flags.has("check") || submit) {
+    const dest = target(name, cluster);
+    const checker = `${cluster.prelude ? `${cluster.prelude} && ` : ""}${quote(cluster.python)} -`;
+    if (dryRun) console.log(dim(`# ${checks.length} staged-input checks: ${shellJoin(sshArgv(dest, checker))}`));
+    else {
+      const checked = sshCapture(dest, checker, recipes.checkScript(checks));
+      if (checked.code !== 0) throw new Fail((checked.err || checked.out).trim() || `The checks could not run on ${name}`);
+      ok(checked.out.trim());
+    }
+  }
+  console.log(flags.has("shell") || submit ? line : JSON.stringify(plan, null, 2));
+  if (!submit || dryRun) return 0;
+
   if (!(await confirm(`Submit this job on ${name}?`, args.flags.has("yes")))) {
     console.log("Not submitted.");
     return 0;
   }
-  const result = sshCapture(dest, `${prefix}${line}`);
+  const result = sshCapture(target(name, cluster), line);
   process.stdout.write(result.out);
   process.stderr.write(result.err);
   const id = parseJobId(result.out);
@@ -324,6 +395,7 @@ export async function main(argv: string[]): Promise<number> {
     case "doctor": return doctor(args);
     case "status": return showStatus();
     case "config": return config(args);
+    case "recipe": return recipe(args);
     case "update":
       if (args.flags.has("dry-run")) {
         console.log(`curl -fsSL ${INSTALL_URL} | bash`);
@@ -347,7 +419,7 @@ export async function main(argv: string[]): Promise<number> {
       return 0;
     }
   }
-  const clusterCommands = ["up", "connect", "down", "ssh", "jobs", "submit", "logs", "cancel", "recipe"];
+  const clusterCommands = ["up", "connect", "down", "ssh", "jobs", "submit", "logs", "cancel"];
   if (!clusterCommands.includes(command)) throw new Fail(`Unknown command "${command}". Run lg --help`);
   const cluster = getCluster(loadConfig(), second);
   const dest = () => target(second, cluster);
@@ -362,8 +434,7 @@ export async function main(argv: string[]): Promise<number> {
     case "jobs": return remote(dest(), "squeue --me", args);
     case "cancel": return remote(dest(), `scancel ${jobId(args.words[2])}`, args);
     case "submit": return submit(second, cluster, args);
-    case "logs": return logs(second, cluster, args);
-    default: return recipe(second, cluster, args);
+    default: return logs(second, cluster, args);
   }
 }
 

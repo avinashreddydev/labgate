@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 process.env.LABGATE_NO_MAIN = "1";
-const { parseArgs, parseJobId } = await import("./cli.ts");
+const { parseArgs, parseJobId, recipeOptions } = await import("./cli.ts");
+const recipes = await import("./recipes.ts");
 const { DEFAULTS, setKey } = await import("./config.ts");
 const { sshArgv } = await import("./ssh.ts");
 const { quote, remotePath, shellJoin } = await import("./util.ts");
@@ -68,4 +69,58 @@ test("ssh reuses one control connection", () => {
   assert.equal(argv[0], "ssh");
   assert.ok(argv.includes("ControlMaster=auto"));
   assert.deepEqual(argv.slice(-2), ["jdoe@hpg.rc.ufl.edu", "squeue --me"]);
+});
+
+const TRAIN = { model: "/blue/m", dataset: "/blue/d", output: "/blue/o", image: "/blue/i.sif", "slime-source": "/blue/s" };
+
+test("profiles inherit settings and append flags", () => {
+  const tp4 = recipes.PROFILES["golem-300k-tp4"];
+  assert.equal(tp4.gpus, 4);
+  assert.equal(tp4.prefill_chunk_size, 8192);
+  assert.deepEqual(tp4.flags, recipes.PROFILES["golem-300k-tp2"].flags);
+  const dspark = recipes.PROFILES["capybara-grpo-tp2-dspark"];
+  assert.equal(dspark.objective, "grpo");
+  assert.deepEqual(dspark.flags?.slice(-4), ["--speculation", "dspark", "--dspark-block", "7"]);
+});
+
+test("a training plan renders one sbatch line", () => {
+  const { plan, checks } = recipes.trainingPlan("capybara-sft-tp2", { ...TRAIN, account: "lab", walltime: "4:00:00" }, "/code");
+  assert.deepEqual(plan.argv.slice(0, 9), [
+    "sbatch", "--chdir=/code", "--gres=gpu:b200:2", "--cpus-per-task=4", "--mem=28G", "--time=4:00:00", "--account", "lab",
+    "/code/training/capybara/native.sbatch",
+  ]);
+  assert.equal(plan.environment.CAPYBARA_EXPECT_MODE, "sft");
+  assert.ok(!plan.argv.includes("--reward"));
+  assert.ok(recipes.planAsShell(plan).startsWith("env CAPYBARA_SLIME_IMAGE=/blue/i.sif "));
+  assert.deepEqual(checks[0], { kind: "absent", path: "/blue/o" });
+  assert.ok(checks.some((check) => check.kind === "manifest-mode" && check.expect === "sft"));
+});
+
+test("GRPO plans carry a reward and reject bad options", () => {
+  const { plan } = recipes.trainingPlan("capybara-grpo-tp2-smoke", TRAIN, "/code");
+  assert.equal(plan.argv.at(-1), "/code/training/capybara/fixtures/synthetic_reward.py:score");
+  assert.throws(() => recipes.trainingPlan("capybara-sft-tp2", { ...TRAIN, reward: "a:b" }, "/code"), /Only GRPO/);
+  assert.throws(() => recipes.trainingPlan("capybara-sft-tp2", { ...TRAIN, "final-save-buffer": "5" }, "/code"), /final-save buffer/);
+  assert.throws(() => recipes.trainingPlan("capybara-sft-tp2", { ...TRAIN, model: "relative" }, "/code"), /absolute path/);
+  assert.throws(() => recipes.trainingPlan("capybara-grpo-tp2-dspark", TRAIN, "/code"), /--draft/);
+});
+
+test("serving plans stay on loopback and differ by model", () => {
+  const golem = recipes.servingPlan("golem-attention-dp2", { model: "/m", image: "/i.sif", "sglang-source": "/sg" }).plan;
+  assert.equal(golem.environment.APPTAINERENV_PYTHONPATH, "/sg");
+  assert.equal(golem.argv[golem.argv.indexOf("--host") + 1], "127.0.0.1");
+  assert.equal(golem.argv[golem.argv.indexOf("--chunked-prefill-size") + 1], "16384");
+  const capybara = recipes.servingPlan("capybara-serve-tp1", { model: "/m", image: "/i.sif", "context-length": "1000" }).plan;
+  assert.ok(capybara.argv.includes("--contain"));
+  assert.equal(capybara.argv[capybara.argv.indexOf("--context-length") + 1], "1000");
+  assert.throws(() => recipes.servingPlan("capybara-serve-tp1", { model: "/m", image: "/i.sif", "sglang-source": "/sg" }), /Golem/);
+  assert.throws(() => recipes.servingPlan("mariana", { model: "/m", image: "/i.sif" }), /Choose a serving profile/);
+});
+
+test("recipe options accept both --flag value and --flag=value", () => {
+  const parsed = recipeOptions(["capybara-sft-tp2", "--model", "/m", "--walltime=4:00:00", "--check"]);
+  assert.deepEqual(parsed.positional, ["capybara-sft-tp2"]);
+  assert.deepEqual(parsed.options, { model: "/m", walltime: "4:00:00" });
+  assert.ok(parsed.flags.has("check"));
+  assert.throws(() => recipeOptions(["--bogus"]), /Unknown recipe flag/);
 });

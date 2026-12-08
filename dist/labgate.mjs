@@ -29,7 +29,7 @@ var Fail = class extends Error {
 function quote(word) {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
 }
-var shellJoin = (words) => words.map(quote).join(" ");
+var shellJoin = (words2) => words2.map(quote).join(" ");
 function remotePath(path) {
   if (path === "~") return '"$HOME"';
   return path.startsWith("~/") ? `"$HOME"/${quote(path.slice(2))}` : quote(path);
@@ -91,7 +91,7 @@ var cluster = (vpn, host) => ({
   vpn,
   host,
   user: "",
-  recipesDir: "~/ModelRecipes",
+  codeDir: "",
   python: "python3",
   prelude: ""
 });
@@ -139,7 +139,7 @@ function setKey(config2, key, value) {
     return;
   }
   const [name, field] = key.split(".");
-  const fields = ["vpn", "host", "user", "recipesDir", "python", "prelude"];
+  const fields = ["vpn", "host", "user", "codeDir", "python", "prelude"];
   if (!name || !field || !fields.includes(field)) {
     throw new Fail(`Use CLUSTER.FIELD with one of: ${fields.join(", ")}; or ucfVpnHost`);
   }
@@ -188,6 +188,326 @@ function sshRun(dest, command, tty = !command) {
 function sshCapture(dest, command, input) {
   const [program, ...args] = sshArgv(dest, command);
   return capture(program, args, { input });
+}
+
+// src/recipes.ts
+var words = (text) => text.trim().split(/\s+/);
+var ENTRIES = {
+  "mariana": { model: "Mariana", workflow: "serving", guide: "serving/mariana/README.md", gpus: 4, cpus: 8, memory_gib: 128, context: 524288, concurrency: 32 },
+  "golem-private-tp2": { model: "Golem", workflow: "serving", guide: "serving/golem/README.md", gpus: 2, cpus: 4, memory_gib: 32, context: 3e5, concurrency: 16 },
+  "golem-short-tp2": { model: "Golem", workflow: "serving benchmark", guide: "serving/golem/README.md", gpus: 2, context: 32768, concurrency: 16 },
+  "golem-short-tp4": { model: "Golem", workflow: "serving benchmark", guide: "serving/golem/README.md", gpus: 4, context: 32768, concurrency: 16 },
+  "golem-300k-tp2": {
+    model: "Golem",
+    workflow: "serving benchmark",
+    guide: "serving/golem/README.md",
+    gpus: 2,
+    context: 3e5,
+    concurrency: 16,
+    decode_graph: 32,
+    prefill_chunk_size: 8192,
+    flags: words("--mem-fraction-static 0.82 --max-mamba-cache-size 320 --mamba-full-memory-ratio 0.9")
+  },
+  "golem-300k-tp4": { inherits: "golem-300k-tp2", gpus: 4, flags: [] },
+  "golem-attention-dp2": { inherits: "golem-300k-tp2", prefill_chunk_size: 16384, flags: words("--dp-size 2 --enable-dp-attention --ep-size 2") },
+  "capybara-serve-tp1": { model: "Capybara", workflow: "serving candidate", guide: "serving/capybara/README.md", gpus: 1, context: 262144, concurrency: 8 },
+  "capybara-sft-tp2": {
+    model: "Capybara",
+    workflow: "native training",
+    guide: "training/capybara/PROFILES.md",
+    objective: "sft",
+    gpus: 2,
+    cpus: 4,
+    memory_gib: 28,
+    flags: words(`--tp 2 --update full --precision bf16 --optimizer-state bf16 --max-tokens 3072 --recompute none
+      --logprob-chunk 512 --steps 25 --warmup 5 --global-batch 64`)
+  },
+  "capybara-sft-tp2-2k": {
+    model: "Capybara",
+    workflow: "native training",
+    guide: "training/capybara/TWO-B200.md",
+    objective: "sft",
+    gpus: 2,
+    cpus: 4,
+    memory_gib: 28,
+    flags: words(`--tp 2 --update full --precision bf16 --optimizer-state bf16 --max-tokens 2048 --recompute selective
+      --logprob-chunk 256 --steps 25 --warmup 5 --global-batch 64`)
+  },
+  "capybara-grpo-tp2-smoke": {
+    model: "Capybara",
+    workflow: "native training",
+    guide: "training/capybara/TWO-B200.md",
+    objective: "grpo",
+    reward_file: "training/capybara/fixtures/synthetic_reward.py",
+    gpus: 2,
+    cpus: 4,
+    memory_gib: 29,
+    flags: words(`--tp 2 --rollout-tp 2 --update final-block --precision bf16 --optimizer-state fp32 --resident --check-logprobs
+      --max-tokens 4096 --completion-length 512 --recompute none --logprob-chunk 256 --rollout-memory 0.34
+      --rollout-concurrency 16 --ssm-dtype bfloat16 --global-batch 16 --generations 4 --steps 5 --warmup 1
+      --prefill-chunk 4096 --sync-bucket-mib 2048`)
+  },
+  "capybara-grpo-tp2-dspark": {
+    workflow: "native training",
+    guide: "training/capybara/TWO-B200.md",
+    inherits: "capybara-grpo-tp2-smoke",
+    draft: true,
+    flags: words("--speculation dspark --dspark-block 7")
+  },
+  "capybara-sft-tp4": {
+    model: "Capybara",
+    workflow: "native training",
+    guide: "training/capybara/PROFILES.md",
+    objective: "sft",
+    gpus: 4,
+    cpus: 16,
+    memory_gib: 160,
+    flags: words(`--tp 4 --update full --precision bf16 --optimizer-state bf16 --max-tokens 4608 --recompute selective
+      --logprob-chunk 512 --steps 37 --warmup 5 --global-batch 64 --recovery-interval 20 --export-hf`)
+  },
+  "capybara-grpo-tp4": {
+    model: "Capybara",
+    workflow: "native training",
+    guide: "training/capybara/PROFILES.md",
+    objective: "grpo",
+    gpus: 4,
+    cpus: 32,
+    memory_gib: 250,
+    flags: words(`--tp 4 --rollout-tp 4 --update full --precision bf16 --optimizer-state bf16 --resident --max-tokens 7424
+      --completion-length 4096 --recompute full --logprob-chunk 512 --rollout-memory 0.28 --rollout-concurrency 32
+      --ssm-dtype bfloat16 --global-batch 32 --generations 8 --curriculum-solved-rate 0.75 --steps 10000 --warmup 5
+      --recovery-interval 10000 --checkpoint-seconds 2400 --checkpoint-model-only --export-hf`)
+  }
+};
+function resolveProfiles() {
+  const resolved = {};
+  for (const [name, entry] of Object.entries(ENTRIES)) {
+    const base = entry.inherits ? resolved[entry.inherits] : void 0;
+    resolved[name] = base ? { ...base, ...entry, flags: [...base.flags ?? [], ...entry.flags ?? []] } : entry;
+  }
+  return resolved;
+}
+var PROFILES = resolveProfiles();
+var isServing = (profile) => profile.workflow === "serving benchmark" || profile.workflow === "serving candidate";
+function clusterPath(options2, name, required = true) {
+  const value = options2[name];
+  if (value === void 0) {
+    if (required) throw new Fail(`--${name} is required`);
+    return void 0;
+  }
+  if (!value.startsWith("/")) throw new Fail(`--${name} must be an absolute path on the cluster, got ${value}`);
+  return value.length > 1 ? value.replace(/\/+$/, "") : value;
+}
+function integer(value, fallback, name) {
+  if (value === void 0) return fallback;
+  if (!/^-?\d+$/.test(value)) throw new Fail(`--${name} takes a whole number`);
+  return Number(value);
+}
+function profileFor(name, accept, kind) {
+  const choices = Object.keys(PROFILES).filter((key) => accept(PROFILES[key]));
+  if (!name || !choices.includes(name)) throw new Fail(`Choose a ${kind} profile: ${choices.join(", ")}`);
+  return PROFILES[name];
+}
+function servingPlan(name, options2) {
+  const profile = profileFor(name, isServing, "serving");
+  const golem = profile.model === "Golem";
+  const model = clusterPath(options2, "model");
+  const image = clusterPath(options2, "image");
+  const source = clusterPath(options2, "sglang-source", false);
+  const containerTmp = clusterPath(options2, "container-tmp", false);
+  if (golem !== Boolean(source)) throw new Fail("The Golem benchmark requires its patched --sglang-source");
+  const port = integer(options2.port, 3e4, "port");
+  if (port < 1 || port > 65535) throw new Fail("Port must be between 1 and 65535");
+  const context = integer(options2["context-length"], profile.context, "context-length");
+  if (context < 1) throw new Fail("Context length must be positive");
+  const checks = [{ kind: "file", path: image }, { kind: "file", path: `${model}/config.json` }, { kind: "shards", path: model }];
+  if (containerTmp) checks.push({ kind: "dir", path: containerTmp });
+  if (source) checks.push({ kind: "file", path: `${source}/sglang/launch_server.py` });
+  const environment = { APPTAINERENV_HF_HUB_OFFLINE: "1" };
+  const bindings = ["--bind", `${model}:${model}:ro`];
+  if (source) {
+    environment.APPTAINERENV_PYTHONPATH = source;
+    bindings.push("--bind", `${source}:${source}:ro`);
+  }
+  const apptainer = ["apptainer", "exec", "--nv"];
+  if (containerTmp) {
+    apptainer.push("--no-mount", "tmp");
+    bindings.push("--bind", `${containerTmp}:/tmp`);
+  } else if (!golem) {
+    apptainer.push("--contain");
+  }
+  if (!golem) environment.APPTAINERENV_PYTHONHOME = "";
+  const argv = [
+    ...apptainer,
+    ...bindings,
+    image,
+    "python",
+    "-m",
+    "sglang.launch_server",
+    "--model-path",
+    model,
+    "--served-model-name",
+    profile.model.toLowerCase(),
+    "--host",
+    "127.0.0.1",
+    "--port",
+    String(port),
+    "--tp-size",
+    String(profile.gpus),
+    "--context-length",
+    String(context),
+    "--max-running-requests",
+    String(profile.concurrency)
+  ];
+  if (golem) {
+    argv.push(
+      "--moe-runner-backend",
+      "flashinfer_trtllm",
+      "--disable-shared-experts-fusion",
+      "--cuda-graph-max-bs-decode",
+      String(profile.decode_graph ?? 16),
+      "--dsa-prefill-backend",
+      "trtllm",
+      "--dsa-decode-backend",
+      "trtllm",
+      "--kv-cache-dtype",
+      "fp8_e4m3"
+    );
+    if (profile.prefill_chunk_size) argv.push("--chunked-prefill-size", String(profile.prefill_chunk_size));
+  } else {
+    argv.push(
+      "--attention-backend",
+      "trtllm_mha",
+      "--linear-attn-prefill-backend",
+      "flashinfer",
+      "--linear-attn-decode-backend",
+      "flashinfer",
+      "--mamba-ssm-dtype",
+      "bfloat16",
+      "--chunked-prefill-size",
+      "4096",
+      "--mem-fraction-static",
+      "0.75"
+    );
+  }
+  return { plan: { profile: name, environment, argv: [...argv, ...profile.flags ?? []] }, checks };
+}
+function trainingPlan(name, options2, root) {
+  const profile = profileFor(name, (candidate) => Boolean(candidate.objective), "training");
+  const objective = profile.objective;
+  const flags = profile.flags ?? [];
+  const model = clusterPath(options2, "model");
+  const dataset = clusterPath(options2, "dataset");
+  const output = clusterPath(options2, "output");
+  const image = clusterPath(options2, "image");
+  const slime = clusterPath(options2, "slime-source");
+  const draft = clusterPath(options2, "draft", false);
+  if (options2.reward && objective !== "grpo") throw new Fail("Only GRPO consumes a reward function");
+  if (Boolean(draft) !== Boolean(profile.draft)) throw new Fail("Pass a compatible --draft only for the DSpark profile");
+  let reward = options2.reward ?? (profile.reward_file ? `${root}/${profile.reward_file}:score` : "experiments.toy_curriculum.solo_env:score");
+  const split = reward.lastIndexOf(":");
+  const rewardPath = split > 0 ? reward.slice(0, split) : "";
+  const rewardFunction = reward.slice(split + 1);
+  if (objective === "grpo" && (!rewardPath || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(rewardFunction))) {
+    throw new Fail("Use --reward module:function or /path.py:function");
+  }
+  const rewardFile = objective === "grpo" && rewardPath.endsWith(".py") ? rewardPath : void 0;
+  if (rewardFile && !rewardFile.startsWith("/") && !rewardFile.startsWith("~/")) throw new Fail("A --reward file must be an absolute path on the cluster");
+  const buffer = integer(options2["final-save-buffer"], 0, "final-save-buffer");
+  if (buffer < 0 || buffer > 0 && !flags.includes("--recovery-interval")) {
+    throw new Fail("A final-save buffer must be nonnegative and requires a checkpointing profile");
+  }
+  const stage = options2["stage-model"] ?? "auto";
+  if (!["auto", "0", "1"].includes(stage)) throw new Fail("--stage-model is auto, 0 or 1");
+  const sbatchScript = `${root}/training/capybara/native.sbatch`;
+  const checks = [
+    { kind: "absent", path: output },
+    { kind: "file", path: sbatchScript },
+    { kind: "file", path: `${model}/capybara-source.json` },
+    { kind: "file", path: `${model}/model.safetensors.index.json` },
+    { kind: "file", path: `${dataset}/manifest.json` },
+    { kind: "file", path: image },
+    { kind: "file", path: `${slime}/train.py` },
+    { kind: "shards", path: model },
+    { kind: "manifest-mode", path: `${dataset}/manifest.json`, expect: objective }
+  ];
+  if (rewardFile) checks.push({ kind: "file", path: rewardFile });
+  if (draft) checks.push({ kind: "file", path: `${draft}/config.json` }, { kind: "shards", path: draft });
+  const environment = {
+    CAPYBARA_SLIME_IMAGE: image,
+    CAPYBARA_SLIME_SOURCE: slime,
+    CAPYBARA_EXPECT_MODE: objective,
+    CAPYBARA_STAGE_MODEL: stage,
+    CAPYBARA_FINAL_SAVE_BUFFER: String(buffer)
+  };
+  const argv = ["sbatch", `--chdir=${root}`, `--gres=gpu:b200:${profile.gpus}`, `--cpus-per-task=${profile.cpus}`, `--mem=${profile.memory_gib}G`];
+  if (options2.walltime) argv.push(`--time=${options2.walltime}`);
+  if (options2.account) argv.push("--account", options2.account);
+  if (options2.qos) argv.push("--qos", options2.qos);
+  argv.push(sbatchScript, "--model", model, "--dataset", dataset, "--output", output, ...flags);
+  if (objective === "grpo") argv.push("--reward", reward);
+  if (draft) argv.push("--draft", draft);
+  return { plan: { profile: name, environment, argv }, checks };
+}
+function environmentPlan(mode, name, root) {
+  if (!mode || !["swarm", "orchestrator", "subagents"].includes(mode)) throw new Fail("Choose a mode: swarm, orchestrator, subagents");
+  if (!name || !/^[a-z][a-z0-9-]{0,25}$/.test(name)) {
+    throw new Fail("Use a fresh experiment --name with at most 26 lowercase letters, digits or dashes");
+  }
+  const base = `${root}/environments/multi-agent`;
+  const command = [`${base}/runtime/bin/research-demo`, mode, "--name", name, "--task", `${base}/wsp-task.md`];
+  return {
+    mode,
+    cwd: `${base}/runtime`,
+    board_url: `http://127.0.0.1:8765/board?group=${name}`,
+    prepare: command,
+    run: [...command, "--run"],
+    stop: [...command, "--stop"],
+    artifact_directory: `shared/artifacts/${name}`,
+    scorer: `${base}/score_wsp.py`
+  };
+}
+function planAsShell(plan2) {
+  return shellJoin(["env", ...Object.entries(plan2.environment).map(([key, value]) => `${key}=${value}`), ...plan2.argv]);
+}
+function checkScript(checks) {
+  const encoded = Buffer.from(JSON.stringify(checks)).toString("base64");
+  return `import base64, json, os, sys
+home = os.path.expanduser
+def fail(text):
+    print(text, file=sys.stderr)
+    sys.exit(2)
+for check in json.loads(base64.b64decode("${encoded}")):
+    kind, path = check["kind"], home(check["path"])
+    if kind == "file" and not os.path.isfile(path):
+        fail("Missing file: " + path)
+    elif kind == "dir" and not os.path.isdir(path):
+        fail("Missing directory: " + path)
+    elif kind == "absent" and os.path.exists(path):
+        fail("Output already exists: " + path)
+    elif kind == "manifest-mode":
+        with open(path) as stream:
+            mode = json.load(stream).get("mode")
+        if mode != check["expect"]:
+            fail("Profile expects a prepared %s dataset, found %s: %s" % (check["expect"], mode, path))
+    elif kind == "shards":
+        index = os.path.join(path, "model.safetensors.index.json")
+        names = {"model.safetensors"}
+        if os.path.isfile(index):
+            with open(index) as stream:
+                names = set(json.load(stream)["weight_map"].values())
+            if not names:
+                fail("Empty model weight map: " + index)
+        for name in sorted(names):
+            shard = os.path.join(path, name)
+            if os.path.basename(name) != name or not name.endswith(".safetensors"):
+                fail("Unexpected checkpoint shard name: " + name)
+            if not os.path.isfile(shard):
+                fail("Missing file: " + shard)
+            if not os.path.getsize(shard):
+                fail("Empty checkpoint shard: " + shard)
+print("All %d staged-input checks passed" % ${checks.length})
+`;
 }
 
 // src/vpn.ts
@@ -300,7 +620,7 @@ function down(campus, options2) {
 }
 
 // src/cli.ts
-var VERSION = true ? "0.1.0" : "dev";
+var VERSION = true ? "0.2.0" : "dev";
 var INSTALL_URL = process.env.LABGATE_INSTALL_URL ?? "https://raw.githubusercontent.com/avinashreddydev/labgate/main/install.sh";
 var HELP = `${bold("lg")} ${VERSION} (labgate): campus VPN, SSH, and Slurm jobs from a Mac
 
@@ -320,9 +640,10 @@ ${bold("Jobs")}
   lg submit CLUSTER SCRIPT [--chdir DIR] [--remote] [-- SBATCH_ARGS...]
   lg logs CLUSTER JOBID [-f]            Print or follow the job's output file
   lg cancel CLUSTER JOBID
-  lg recipe CLUSTER [--dir DIR] [--submit] ARGS...
-                                        Run ModelRecipes recipe.py on the cluster.
-                                        With plan-train, --submit runs the planned sbatch.
+  lg recipe list | show PROFILE         Serving and training launch profiles
+  lg recipe plan-serve|plan-train PROFILE ... [--check] [--submit]
+                                        Render the launch command. --check verifies staged
+                                        inputs on the cluster. --submit runs the sbatch.
 
 ${bold("Other")}
   lg config [set KEY VALUE]             Show or change settings, such as hpg.user
@@ -485,7 +806,7 @@ async function setup() {
     cluster2.user = await ask(`${bold(name)} (${cluster2.host}) username:`, cluster2.user);
   }
   const hpg = config2.clusters.hpg;
-  if (hpg) hpg.recipesDir = await ask("ModelRecipes checkout on HiPerGator:", hpg.recipesDir);
+  if (hpg) hpg.codeDir = await ask("Training code directory on HiPerGator (optional):", hpg.codeDir);
   saveConfig(config2);
   ok(`Saved ${configPath()}`);
   console.log(`Next: ${bold("lg doctor")} then ${bold("lg up hpg")}`);
@@ -521,36 +842,111 @@ function logs(name, cluster2, args) {
   const command = `f=$(scontrol show job ${id} 2>/dev/null | sed -n 's/^ *StdOut=//p'); [ -n "$f" ] || { echo "Slurm no longer lists job ${id}. Read its output file with: lg ssh ${name} tail FILE" >&2; exit 1; }; echo "==> $f"; tail -n 100 ${follow}"$f"`;
   return remote(target(name, cluster2), command, args);
 }
-async function recipe(name, cluster2, args) {
-  const recipeArgs = [...args.words.slice(2), ...args.rest];
-  if (!recipeArgs.length) throw new Fail("Usage: lg recipe CLUSTER [--dir DIR] [--submit] list|show|plan-train|plan-serve ...");
-  const dest = target(name, cluster2);
-  const prefix = `${cluster2.prelude ? `${cluster2.prelude} && ` : ""}cd ${remotePath(args.values.dir ?? cluster2.recipesDir)} && `;
-  const python = shellJoin([cluster2.python, "recipe.py"]);
-  if (!args.flags.has("submit")) return remote(dest, `${prefix}${python} ${shellJoin(recipeArgs)}`, args);
-  if (recipeArgs[0] !== "plan-train") throw new Fail("--submit works with plan-train, which renders an sbatch command");
-  const planArgs = recipeArgs.filter((word) => word !== "--shell");
-  if (!planArgs.includes("--check")) planArgs.push("--check");
-  const planCommand = `${prefix}${python} ${shellJoin([...planArgs, "--shell"])}`;
-  if (args.flags.has("dry-run")) {
-    console.log(shellJoin(sshArgv(dest, planCommand)));
-    console.log(dim("# then, after you confirm, the sbatch line that prints"));
+var RECIPE_VALUES = [
+  "model",
+  "image",
+  "sglang-source",
+  "port",
+  "context-length",
+  "container-tmp",
+  "dataset",
+  "output",
+  "slime-source",
+  "account",
+  "qos",
+  "walltime",
+  "final-save-buffer",
+  "reward",
+  "draft",
+  "stage-model",
+  "name"
+];
+var RECIPE_USAGE = `Usage:
+  lg recipe list
+  lg recipe show PROFILE
+  lg recipe [CLUSTER] plan-serve PROFILE --model DIR --image SIF [--sglang-source DIR] [--port N]
+            [--context-length N] [--container-tmp DIR] [--check] [--shell]
+  lg recipe [CLUSTER] plan-train PROFILE --model DIR --dataset DIR --output DIR --image SIF --slime-source DIR
+            [--account A] [--qos Q] [--walltime T] [--final-save-buffer SEC] [--reward SPEC] [--draft DIR]
+            [--stage-model auto|0|1] [--dir CODE_DIR] [--check] [--shell] [--submit]
+  lg recipe [CLUSTER] plan-env swarm|orchestrator|subagents --name NAME [--dir CODE_DIR]
+Paths are absolute paths on the cluster. CLUSTER defaults to hpg.`;
+function recipeOptions(words2) {
+  const positional = [];
+  const options2 = {};
+  const flags = /* @__PURE__ */ new Set();
+  for (let index = 0; index < words2.length; index++) {
+    const word = words2[index];
+    const [name, inline] = word.startsWith("--") ? word.slice(2).split(/=(.*)/s) : [""];
+    if (name === "check" || name === "shell") flags.add(name);
+    else if (RECIPE_VALUES.includes(name)) {
+      const value = inline ?? words2[++index];
+      if (value === void 0) throw new Fail(`--${name} needs a value`);
+      options2[name] = value;
+    } else if (word.startsWith("-")) throw new Fail(`Unknown recipe flag ${word}
+${RECIPE_USAGE}`);
+    else positional.push(word);
+  }
+  return { positional, options: options2, flags };
+}
+function codeRoot(name, cluster2, args) {
+  const dir = args.values.dir ?? cluster2.codeDir;
+  if (!dir) throw new Fail(`Say where the training code lives on ${name}: lg config set ${name}.codeDir /path/on/cluster, or pass --dir`);
+  if (dir.startsWith("/")) return dir.length > 1 ? dir.replace(/\/+$/, "") : dir;
+  if (args.flags.has("dry-run")) return dir;
+  const result = sshCapture(target(name, cluster2), `cd ${remotePath(dir)} && pwd -P`);
+  if (result.code !== 0) throw new Fail(`Cannot open ${dir} on ${name}.
+${result.err.trim()}`);
+  return result.out.trim();
+}
+async function recipe(args) {
+  const settings = loadConfig();
+  const words2 = [...args.words.slice(1), ...args.rest];
+  const name = words2[0] in settings.clusters ? words2.shift() : "hpg";
+  const command = words2.shift();
+  const { positional, options: options2, flags } = recipeOptions(words2);
+  const dryRun = args.flags.has("dry-run");
+  const submit2 = args.flags.has("submit");
+  if (command === "list") {
+    for (const [profile, value] of Object.entries(PROFILES)) {
+      console.log(`${profile.padEnd(26)}${value.model.padEnd(10)}${value.workflow.padEnd(19)}${value.gpus} GPU`);
+    }
     return 0;
   }
-  const planned = sshCapture(dest, planCommand);
-  const line = planned.out.trim();
-  if (planned.code !== 0 || !/^env .*\bsbatch\b/.test(line) || line.includes("\n")) {
-    throw new Fail(`recipe.py did not return an sbatch command.
-${(planned.err || planned.out).trim()}`);
+  if (command === "show") {
+    const profile = PROFILES[positional[0]];
+    if (!profile) throw new Fail(`Unknown profile. Choose one of: ${Object.keys(PROFILES).join(", ")}`);
+    console.log(JSON.stringify(profile, null, 2));
+    return 0;
   }
-  console.log(`${bold("Planned on")} ${name}:
-${line}
-`);
+  const cluster2 = getCluster(settings, name);
+  if (command === "plan-env") {
+    console.log(JSON.stringify(environmentPlan(positional[0], options2.name, codeRoot(name, cluster2, args)), null, 2));
+    return 0;
+  }
+  if (command !== "plan-serve" && command !== "plan-train") throw new Fail(RECIPE_USAGE);
+  if (submit2 && command !== "plan-train") {
+    throw new Fail("--submit works with plan-train. A plan-serve command runs inside a GPU allocation you already hold.");
+  }
+  const { plan: plan2, checks } = command === "plan-serve" ? servingPlan(positional[0], options2) : trainingPlan(positional[0], options2, codeRoot(name, cluster2, args));
+  const line = planAsShell(plan2);
+  if (flags.has("check") || submit2) {
+    const dest = target(name, cluster2);
+    const checker = `${cluster2.prelude ? `${cluster2.prelude} && ` : ""}${quote(cluster2.python)} -`;
+    if (dryRun) console.log(dim(`# ${checks.length} staged-input checks: ${shellJoin(sshArgv(dest, checker))}`));
+    else {
+      const checked = sshCapture(dest, checker, checkScript(checks));
+      if (checked.code !== 0) throw new Fail((checked.err || checked.out).trim() || `The checks could not run on ${name}`);
+      ok(checked.out.trim());
+    }
+  }
+  console.log(flags.has("shell") || submit2 ? line : JSON.stringify(plan2, null, 2));
+  if (!submit2 || dryRun) return 0;
   if (!await confirm(`Submit this job on ${name}?`, args.flags.has("yes"))) {
     console.log("Not submitted.");
     return 0;
   }
-  const result = sshCapture(dest, `${prefix}${line}`);
+  const result = sshCapture(target(name, cluster2), line);
   process.stdout.write(result.out);
   process.stderr.write(result.err);
   const id = parseJobId(result.out);
@@ -591,6 +987,8 @@ async function main(argv) {
       return showStatus();
     case "config":
       return config(args);
+    case "recipe":
+      return recipe(args);
     case "update":
       if (args.flags.has("dry-run")) {
         console.log(`curl -fsSL ${INSTALL_URL} | bash`);
@@ -614,7 +1012,7 @@ async function main(argv) {
       return 0;
     }
   }
-  const clusterCommands = ["up", "connect", "down", "ssh", "jobs", "submit", "logs", "cancel", "recipe"];
+  const clusterCommands = ["up", "connect", "down", "ssh", "jobs", "submit", "logs", "cancel"];
   if (!clusterCommands.includes(command)) throw new Fail(`Unknown command "${command}". Run lg --help`);
   const cluster2 = getCluster(loadConfig(), second);
   const dest = () => target(second, cluster2);
@@ -625,8 +1023,8 @@ async function main(argv) {
     case "down":
       return down2(second, cluster2, args);
     case "ssh": {
-      const words = [...args.words.slice(2), ...args.rest];
-      return remote(dest(), words.length === 1 ? words[0] : shellJoin(words), args, !words.length);
+      const words2 = [...args.words.slice(2), ...args.rest];
+      return remote(dest(), words2.length === 1 ? words2[0] : shellJoin(words2), args, !words2.length);
     }
     case "jobs":
       return remote(dest(), "squeue --me", args);
@@ -634,10 +1032,8 @@ async function main(argv) {
       return remote(dest(), `scancel ${jobId(args.words[2])}`, args);
     case "submit":
       return submit(second, cluster2, args);
-    case "logs":
-      return logs(second, cluster2, args);
     default:
-      return recipe(second, cluster2, args);
+      return logs(second, cluster2, args);
   }
 }
 if (process.argv[1] && !process.argv[1].endsWith(".test.ts") && !process.env.LABGATE_NO_MAIN) {
@@ -653,5 +1049,6 @@ if (process.argv[1] && !process.argv[1].endsWith(".test.ts") && !process.env.LAB
 export {
   main,
   parseArgs,
-  parseJobId
+  parseJobId,
+  recipeOptions
 };

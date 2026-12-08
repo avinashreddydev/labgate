@@ -11,10 +11,10 @@ export interface Cluster {
   host: string;
   /** Cluster login name. Empty means: use the `Host <name>` alias from ~/.ssh/config. */
   user: string;
-  /** ModelRecipes checkout on the cluster, for `labgate recipe`. */
-  recipesDir: string;
+  /** Directory on the cluster that holds the training code, for `lg recipe plan-train`. */
+  codeDir: string;
   python: string;
-  /** Shell snippet run before remote recipe commands, such as `module load python/3.12`. */
+  /** Shell snippet run before the remote input checks, such as `module load python/3.12`. */
   prelude: string;
 }
 
@@ -24,7 +24,7 @@ export interface Config {
 }
 
 const cluster = (vpn: Campus, host: string): Cluster => ({
-  vpn, host, user: "", recipesDir: "~/ModelRecipes", python: "python3", prelude: "",
+  vpn, host, user: "", codeDir: "", python: "python3", prelude: "",
 });
 
 export const DEFAULTS: Config = {
@@ -70,14 +70,14 @@ export function getCluster(config: Config, name: string | undefined): Cluster {
   return found;
 }
 
-/** Set `hpg.user`, `hpg.recipesDir`, `ucfVpnHost`, and so on. */
+/** Set `hpg.user`, `hpg.codeDir`, `ucfVpnHost`, and so on. */
 export function setKey(config: Config, key: string, value: string): void {
   if (key === "ucfVpnHost") {
     config.ucfVpnHost = value;
     return;
   }
   const [name, field] = key.split(".");
-  const fields = ["vpn", "host", "user", "recipesDir", "python", "prelude"];
+  const fields = ["vpn", "host", "user", "codeDir", "python", "prelude"];
   if (!name || !field || !fields.includes(field)) {
     throw new Fail(`Use CLUSTER.FIELD with one of: ${fields.join(", ")}; or ucfVpnHost`);
   }

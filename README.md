@@ -1,6 +1,6 @@
 # labgate
 
-One command from a Mac to the lab clusters. `lg` brings up the campus VPN, opens a shared SSH connection, and runs Slurm jobs on HiPerGator, Newton, or Eustis. It is the macOS companion to the Linux access kit in [ModelRecipes](https://github.com/Gpgabriel25/ModelRecipes/blob/main/access/README.md).
+One command from a Mac to the lab clusters. `lg` brings up the campus VPN, opens a shared SSH connection, and runs Slurm jobs on HiPerGator, Newton, or Eustis. It also carries the lab's serving and training launch profiles, so one tool plans, checks, and submits a job.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/avinashreddydev/labgate/main/install.sh | bash
@@ -47,22 +47,26 @@ lg ssh hpg slurmInfo -g GROUP
 
 `submit` pipes a local script to `sbatch` on the cluster. Use `--remote` when the script already lives there. Arguments after `--` go to `sbatch`.
 
-### ModelRecipes plans
+### Launch profiles
 
-`lg recipe` runs `recipe.py` in the ModelRecipes checkout on the cluster, so path checks see cluster paths. The checkout defaults to `~/ModelRecipes`. Change it with `lg config set hpg.recipesDir PATH` or `--dir`.
+`lg recipe` holds the lab's serving and training profiles and renders the launch command for each. Planning runs on the Mac. `--check` verifies the staged inputs on the cluster, and `--submit` runs the `sbatch` line there after you confirm.
 
 ```bash
-lg recipe hpg list
-lg recipe hpg --submit plan-train capybara-sft-tp2 \
-  --model "$A/capybara/bf16" --dataset /blue/GROUP/USER/data --output /blue/GROUP/USER/run-01 \
-  --image "$A/capybara/slime.sif" --slime-source "$A/capybara/slime-trainer" --account GROUP
+lg recipe list
+lg recipe show capybara-grpo-tp4
+lg recipe plan-serve capybara-serve-tp1 --model /blue/GROUP/models/capybara --image /blue/GROUP/sglang.sif --check --shell
+lg recipe plan-train capybara-sft-tp2 --submit \
+  --model /blue/GROUP/models/capybara-bf16 --dataset /blue/GROUP/USER/data --output /blue/GROUP/USER/run-01 \
+  --image /blue/GROUP/slime.sif --slime-source /blue/GROUP/slime-trainer --account GROUP --walltime 4:00:00
 ```
 
-With `--submit`, labgate renders the plan with `--check`, prints the `sbatch` line, and submits after you confirm. `--yes` skips the question. If the cluster's default Python is older than 3.11, set a prelude such as `lg config set hpg.prelude "module load python/3.12"`.
+Paths are absolute paths on the cluster. The cluster defaults to `hpg`; name another one right after `recipe`. A `plan-serve` command is meant to run inside a GPU allocation you already hold.
+
+Training jobs run the lab's `training/capybara/native.sbatch`, so tell `lg` where that code lives on the cluster with `lg config set hpg.codeDir /path/on/cluster` or `--dir`. The checks need any Python 3 on the cluster. If it is not on the default path, set a prelude such as `lg config set hpg.prelude "module load python"`.
 
 ## Settings
 
-`lg config` prints the settings stored in `~/.config/labgate/config.json`. Each cluster has `user`, `host`, `vpn`, `recipesDir`, `python`, and `prelude`.
+`lg config` prints the settings stored in `~/.config/labgate/config.json`. Each cluster has `user`, `host`, `vpn`, `codeDir`, `python`, and `prelude`.
 
 ```bash
 lg config set hpg.user YOUR_HPG_USERNAME
