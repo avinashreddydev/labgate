@@ -620,7 +620,7 @@ function down(campus, options2) {
 }
 
 // src/cli.ts
-var VERSION = true ? "0.2.0" : "dev";
+var VERSION = true ? "0.2.1" : "dev";
 var INSTALL_URL = process.env.LABGATE_INSTALL_URL ?? "https://raw.githubusercontent.com/avinashreddydev/labgate/main/install.sh";
 var HELP = `${bold("lg")} ${VERSION} (labgate): campus VPN, SSH, and Slurm jobs from a Mac
 
@@ -647,7 +647,7 @@ ${bold("Jobs")}
 
 ${bold("Other")}
   lg config [set KEY VALUE]             Show or change settings, such as hpg.user
-  lg update                             Install the latest release
+  lg update                             Install the latest version (also: lg upgrade)
 
 ${bold("Flags")}
   --dry-run       Print the commands without running them
@@ -990,6 +990,7 @@ async function main(argv) {
     case "recipe":
       return recipe(args);
     case "update":
+    case "upgrade":
       if (args.flags.has("dry-run")) {
         console.log(`curl -fsSL ${INSTALL_URL} | bash`);
         return 0;

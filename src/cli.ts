@@ -36,7 +36,7 @@ ${bold("Jobs")}
 
 ${bold("Other")}
   lg config [set KEY VALUE]             Show or change settings, such as hpg.user
-  lg update                             Install the latest release
+  lg update                             Install the latest version (also: lg upgrade)
 
 ${bold("Flags")}
   --dry-run       Print the commands without running them
@@ -397,6 +397,7 @@ export async function main(argv: string[]): Promise<number> {
     case "config": return config(args);
     case "recipe": return recipe(args);
     case "update":
+    case "upgrade":
       if (args.flags.has("dry-run")) {
         console.log(`curl -fsSL ${INSTALL_URL} | bash`);
         return 0;
